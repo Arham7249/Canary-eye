@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import shutil
 import tempfile
 import uuid
@@ -99,6 +100,17 @@ async def evaluate_directories(
         evaluation.verdict = final_verdict
         evaluation.explanation = explanation
     return evaluation
+
+
+_NATIVE_OR_NET_DIFF_RE = re.compile(
+    r"(?:\+\+\+\s+b/.*\.(?:c|cc|cpp|h|hpp|rs|go|node|so|pyd|gyp)\b|\+[^\n]*(?:\bfetch\s*\(|\bhttp\.request\s*\(|\bhttps\.request\s*\(|\baxios\.|\brequests\.|\bhttpx\.|\burllib\.request\b))"
+)
+
+
+def _has_unverified_risk_in_static_diff(findings: list[Finding], raw_diff: str) -> bool:
+    if any(f.type in ("install_script", "new_url") for f in findings):
+        return True
+    return bool(_NATIVE_OR_NET_DIFF_RE.search(raw_diff))
 
 
 def _resolve_local_path(raw_ref: str, dest: Path) -> Path | None:
@@ -251,13 +263,25 @@ async def run_audit_flow(
         )
 
     all_findings = evaluation.findings + extra_findings
+    coverage = "static_only" if evaluation.payload_diff.get("sandbox_skipped") else "static_and_sandbox"
+    if coverage == "static_only" and _has_unverified_risk_in_static_diff(all_findings, evaluation.raw_diff):
+        if not any(f.type == "static_only_unverified" for f in all_findings):
+            all_findings.append(
+                Finding(
+                    type="static_only_unverified",
+                    severity="medium",
+                    file="<sandbox>",
+                    line=1,
+                    evidence="sandbox_skipped=true with install/native/network signals in diff",
+                    explanation="Runtime sandbox was skipped; package with install/native/network code cannot be ALLOWed without dynamic verification.",
+                )
+            )
     det_verdict = compute_deterministic_verdict(
         all_findings, provenance_regression=provenance_regression
     )
     final_verdict = evaluation.verdict
     if det_verdict == "BLOCK" or (det_verdict == "REVIEW" and final_verdict == "ALLOW"):
         final_verdict = det_verdict
-    coverage = "static_only" if evaluation.payload_diff.get("sandbox_skipped") else "static_and_sandbox"
 
     return AuditRecord(
         id=f"ug_{uuid.uuid4().hex[:10]}",
