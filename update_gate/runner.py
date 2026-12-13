@@ -12,6 +12,8 @@ import httpx
 from update_gate.differ import compute_deterministic_verdict, diff_directories
 from update_gate.fetcher import (
     WithdrawnVersionError,
+    _safe_extract_tar,
+    _safe_extract_zip,
     fetch_npm_versions,
     fetch_pypi_versions,
 )
@@ -99,6 +101,25 @@ async def evaluate_directories(
     return evaluation
 
 
+def _resolve_local_path(raw_ref: str, dest: Path) -> Path | None:
+    p = Path(raw_ref)
+    if not p.exists():
+        return None
+    if p.is_dir():
+        return p
+    if p.is_file():
+        dest.mkdir(parents=True, exist_ok=True)
+        raw = p.read_bytes()
+        lower = p.name.lower()
+        if lower.endswith((".tar.gz", ".tgz")):
+            _safe_extract_tar(raw, dest)
+            return dest
+        if lower.endswith(".zip"):
+            _safe_extract_zip(raw, dest)
+            return dest
+    return None
+
+
 async def run_audit_flow(
     req: AuditRequest,
     *,
@@ -118,6 +139,12 @@ async def run_audit_flow(
                 dir_a, dir_b = build_postmark_replay_fixture()
             elif req.package in build_synthetic_mutations():
                 dir_a, dir_b = build_synthetic_mutations()[req.package]
+            elif req.ecosystem == "local":
+                local_a = _resolve_local_path(req.from_version, Path(tmp_dir) / "local_a")
+                local_b = _resolve_local_path(req.to_version, Path(tmp_dir) / "local_b")
+                if local_a is None or local_b is None:
+                    raise LookupError(f"Local directories or tarballs not found: {key}")
+                dir_a, dir_b = local_a, local_b
             elif req.ecosystem == "npm":
                 fetched = await fetch_npm_versions(
                     req.package, req.from_version, req.to_version, Path(tmp_dir)

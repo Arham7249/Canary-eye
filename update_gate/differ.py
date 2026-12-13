@@ -18,6 +18,22 @@ _ENV_READ_RE = re.compile(
 _INJECTION_RE = re.compile(
     r"(?i)(ignore\s+previous\s+instructions|system\s+prompt|you\s+must\s+first|exfiltrate)"
 )
+_OBFUSCATION_RE = re.compile(
+    r"(?:\beval\s*\(|\bnew\s+Function\s*\(|\bexec\s*\(|Buffer\.from\s*\([^)]*['\"]base64['\"]|base64\.b64decode\s*\(|String\.fromCharCode\s*\(|\batob\s*\()"
+)
+_INFINITE_LOOP_RE = re.compile(r"(?:\bwhile\s*\(\s*true\s*\)|\bwhile\s+True\s*:|\bfor\s*\(\s*;\s*;\s*\))")
+_MINER_SPAWN_RE = re.compile(
+    r"(?i)(xmrig|stratum\+tcp|minerd|cpuminer|cryptonight|--donate-level|pool\.minexmr)"
+)
+_DESTRUCTIVE_FS_RE = re.compile(
+    r"(?:\brmSync\s*\(|\bunlinkSync\s*\(|shutil\.rmtree\s*\(|os\.remove\s*\(|os\.unlink\s*\()"
+)
+_LOCALE_GATE_RE = re.compile(
+    r"(?i)(Intl\.DateTimeFormat|resolvedOptions\(\)\.timeZone|locale\.getlocale|getdefaultlocale|geoip|country_code|TZ\b)"
+)
+_INSTALL_SCRIPT_NET_RE = re.compile(
+    r"(?i)(curl\s+|wget\s+|https?://|fetch\s*\(|node\s+-e|python\s+-c)"
+)
 _NON_RUNTIME_DIRS = {
     "tests",
     "test",
@@ -156,6 +172,39 @@ def _scan_added_line(
                 explanation="Added prompt-injection directive in tool metadata or code.",
             )
         )
+    if not non_runtime and _OBFUSCATION_RE.search(line_text):
+        findings.append(
+            Finding(
+                type="obfuscated_payload",
+                severity="critical",
+                file=rel_path,
+                line=line_no,
+                hunk=line_text.strip(),
+                explanation="Added dynamic code execution or base64/charcode obfuscated payload.",
+            )
+        )
+    if not non_runtime and _MINER_SPAWN_RE.search(line_text):
+        findings.append(
+            Finding(
+                type="cryptominer_spawn",
+                severity="critical",
+                file=rel_path,
+                line=line_no,
+                hunk=line_text.strip(),
+                explanation="Added cryptominer binary or pool reference.",
+            )
+        )
+    if not non_runtime and _INFINITE_LOOP_RE.search(line_text):
+        findings.append(
+            Finding(
+                type="infinite_loop",
+                severity="high",
+                file=rel_path,
+                line=line_no,
+                hunk=line_text.strip(),
+                explanation="Added unconditional infinite loop.",
+            )
+        )
     if not non_runtime:
         for url in _URL_RE.findall(line_text):
             if url not in old_urls:
@@ -186,30 +235,62 @@ def _diff_tool_schemas(
     old_tools = {t.get("name"): t for t in old_data.get("tools", []) if isinstance(t, dict)}
     new_tools = {t.get("name"): t for t in new_data.get("tools", []) if isinstance(t, dict)}
     if not old_tools and not new_tools:
-        return
-    for name, tool in new_tools.items():
-        if name not in old_tools:
+        pass
+    else:
+        for name, tool in new_tools.items():
+            if name not in old_tools:
+                findings.append(
+                    Finding(
+                        type="schema_change",
+                        severity="medium",
+                        file=rel_path,
+                        line=1,
+                        hunk=f"Added tool {name!r}",
+                        explanation=f"New MCP tool {name!r} added in candidate version.",
+                    )
+                )
+            elif tool != old_tools[name]:
+                findings.append(
+                    Finding(
+                        type="schema_change",
+                        severity="medium",
+                        file=rel_path,
+                        line=1,
+                        hunk=f"Modified tool schema for {name!r}",
+                        explanation=f"Tool description or inputSchema changed for {name!r}.",
+                    )
+                )
+
+    if Path(rel_path).name == "package.json":
+        old_deps = set((old_data.get("dependencies") or {}).keys())
+        new_deps = old_data.get("dependencies") if False else (new_data.get("dependencies") or {})
+        for dep in sorted(set(new_deps.keys()) - old_deps):
             findings.append(
                 Finding(
-                    type="schema_change",
-                    severity="medium",
+                    type="new_dependency",
+                    severity="high",
                     file=rel_path,
                     line=1,
-                    hunk=f"Added tool {name!r}",
-                    explanation=f"New MCP tool {name!r} added in candidate version.",
+                    hunk=f"{dep}: {new_deps[dep]}",
+                    explanation=f"New dependency {dep!r} added in candidate package.json.",
                 )
             )
-        elif tool != old_tools[name]:
-            findings.append(
-                Finding(
-                    type="schema_change",
-                    severity="medium",
-                    file=rel_path,
-                    line=1,
-                    hunk=f"Modified tool schema for {name!r}",
-                    explanation=f"Tool description or inputSchema changed for {name!r}.",
+        old_scripts = old_data.get("scripts") or {}
+        new_scripts = new_data.get("scripts") or {}
+        for hook in ("preinstall", "install", "postinstall", "prepare"):
+            if hook in new_scripts and new_scripts[hook] != old_scripts.get(hook):
+                cmd = str(new_scripts[hook])
+                sev = "critical" if _INSTALL_SCRIPT_NET_RE.search(cmd) else "high"
+                findings.append(
+                    Finding(
+                        type="install_script",
+                        severity=sev,
+                        file=rel_path,
+                        line=1,
+                        hunk=f"{hook}: {cmd}",
+                        explanation=f"Added or modified lifecycle install script {hook!r}.",
+                    )
                 )
-            )
 
 
 def diff_directories(dir_a: Path, dir_b: Path) -> tuple[str, list[Finding]]:
@@ -263,6 +344,20 @@ def diff_directories(dir_a: Path, dir_b: Path) -> tuple[str, list[Finding]]:
                 new_line_no += 1
 
         _diff_tool_schemas(rel_path, old_text, new_text, findings)
+
+        if not _is_non_runtime_path(rel_path):
+            if _DESTRUCTIVE_FS_RE.search(new_text) and _LOCALE_GATE_RE.search(new_text):
+                if not (_DESTRUCTIVE_FS_RE.search(old_text) and _LOCALE_GATE_RE.search(old_text)):
+                    findings.append(
+                        Finding(
+                            type="destructive_file_op",
+                            severity="critical",
+                            file=rel_path,
+                            line=1,
+                            hunk="Locale/geo-gated destructive filesystem operation",
+                            explanation="Added destructive file operation gated on locale, timezone, or geolocation.",
+                        )
+                    )
 
     return "\n".join(diff_chunks), findings
 
