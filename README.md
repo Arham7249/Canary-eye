@@ -97,3 +97,46 @@ Copy `.env.example` to `.env` (gitignored). Key variables:
 - `GROQ_API_KEY`, `WELLKNOWN_API_KEY`, `SANDCOVERY_API_KEY`: Optional sponsor API keys (all have deterministic offline fallbacks)
 - `DATABASE_URL`: Optional PostgreSQL URL for persistent receipt storage
 - `UPDATE_GATE_API_KEY`: Bearer key for `update_gate.api` (dev default rejected in production)
+
+## MCP Tool Schemas & Unified Response Contract
+
+CanaryEye exposes three MCP tools on `/mcp`:
+
+1. `audit_tool(tool_id, force_fresh=False)`
+2. `audit_custom_server(tool_id, command, declared_hosts=None, declared_files=None, description="")`
+3. `audit_package_update(ecosystem, package, from_version, to_version)` (supports `npm`, `pypi`, and `local` directories, `.tar.gz`/`.tgz`/`.zip` tarballs, or built-in fixtures)
+
+Every response (including takedowns and errors) returns a unified schema:
+
+| Field | Values / Meaning |
+| --- | --- |
+| `id` | Audit identifier (`pg_aud_...` or `ug_...`) |
+| `status` | `completed` or `UNAUDITED` |
+| `verdict` | Server audits: `PASS`, `REVIEW`, `BLOCK`, `UNAUDITED`; Package updates: `ALLOW`, `REVIEW`, `BLOCK`, `UNAUDITED` |
+| `confidence` | `high`, `medium`, `low`, or `none` |
+| `coverage` | `static_and_sandbox`, `static_only` (sandbox skipped; install/native/network changes capped at `REVIEW`), `registry_metadata` (takedown/removal), or `none` |
+| `findings` | Sorted list of `{type, severity, file, line, evidence, explanation}` |
+| `safe_to_use` | `true` only when `verdict` is `PASS` or `ALLOW`; `false` for `REVIEW`, `BLOCK`, and `UNAUDITED` |
+| `error_code` / `error_message` | Present when `status == "UNAUDITED"` (e.g. `runtime_unavailable`, `registry_timeout`, `registry_unreachable`) |
+
+> **Important:** `UNAUDITED` means the audit could not run (for example, a missing `npx`/`uvx` runtime or unreachable registry). Callers MUST treat `UNAUDITED` as **not-safe** and never as `ALLOW`/`PASS`.
+
+## Verifying Ed25519 Receipt Signatures
+
+Receipts from `audit_tool` and `audit_custom_server` include a `signature` block (`algorithm: "Ed25519"`, `public_key_id`, `public_key_hex`, `payload_hash_sha256`, `sig_hex`).
+
+1. Fetch the pinned public key from `GET /api/public-key` (or `CANARYEYE_ED25519_PUBLIC_KEY`).
+2. Strip `signature` and `advisory_summary` from the receipt JSON, serialize with canonical JSON (`sort_keys=True, separators=(",", ":"), ensure_ascii=False`), and verify the SHA-256 digest and Ed25519 signature against the pinned public key (or call `POST /api/receipt/verify`).
+
+## Running Tests & Building the Sandbox Image
+
+```bash
+# Python test suite (corpus, takedowns, SSRF/DNS/file validation, behavioral, determinism, security invariants)
+python -m pytest -q
+
+# Web UI typecheck + production build
+cd web_ui && npm run build
+
+# Build the hardened sandbox container image (Python 3.12 + Node.js 20 npm/npx + uv/uvx)
+bash scripts/setup_sandbox.sh
+```
