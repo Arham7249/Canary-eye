@@ -111,13 +111,19 @@ Every response (including takedowns and errors) returns a unified schema:
 | Field | Values / Meaning |
 | --- | --- |
 | `id` | Audit identifier (`pg_aud_...` or `ug_...`) |
-| `status` | `completed` or `UNAUDITED` |
+| `status` | `completed`, `UNAUDITED`, or `REJECTED` |
 | `verdict` | Server audits: `PASS`, `REVIEW`, `BLOCK`, `UNAUDITED`; Package updates: `ALLOW`, `REVIEW`, `BLOCK`, `UNAUDITED` |
 | `confidence` | `high`, `medium`, `low`, or `none` |
-| `coverage` | `static_and_sandbox`, `static_only` (sandbox skipped; install/native/network changes capped at `REVIEW`), `registry_metadata` (takedown/removal), or `none` |
-| `findings` | Sorted list of `{type, severity, file, line, evidence, explanation}` |
-| `safe_to_use` | `true` only when `verdict` is `PASS` or `ALLOW`; `false` for `REVIEW`, `BLOCK`, and `UNAUDITED` |
-| `error_code` / `error_message` | Present when `status == "UNAUDITED"` (e.g. `runtime_unavailable`, `registry_timeout`, `registry_unreachable`) |
+| `coverage` | `static_and_sandbox`, `static_only` (sandbox skipped; install/native/network changes capped at `REVIEW`), `registry_metadata` (takedown/removal), `input_validation` (`REJECTED`), or `none` |
+| `findings` | Sorted by `(severity desc, type, file, line)` of `{type, severity, file, line, evidence, explanation}` |
+| `safe_to_use` | `true` only when `verdict` is `PASS` or `ALLOW`; `false` for `REVIEW`, `BLOCK`, `UNAUDITED`, and `REJECTED` |
+| `error_code` / `error_message` | Present when `status` is `UNAUDITED` or `REJECTED` (e.g. `runtime_unavailable`, `unsafe_declared_host`, `unsafe_declared_file`) |
+
+### Package Update Verdict Policy
+
+- **`BLOCK`**: At least 1 `critical` finding, or at least 2 `high` findings (corroborating evidence), or a registry takedown/removal (`registry_takedown` / `package_removed`).
+- **`REVIEW`**: A single `high` finding, or at least 1 `medium` finding, or `provenance_regression` (including `static_only` packages with install/native/network changes).
+- **`ALLOW`**: No `critical`/`high`/`medium` findings (`low`/informational findings remain listed in `findings[]` without changing the verdict).
 
 > **Important:** `UNAUDITED` means the audit could not run (for example, a missing `npx`/`uvx` runtime or unreachable registry). Callers MUST treat `UNAUDITED` as **not-safe** and never as `ALLOW`/`PASS`.
 

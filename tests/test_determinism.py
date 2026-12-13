@@ -30,6 +30,43 @@ async def test_package_update_determinism_five_runs_malicious_fixture(
         assert res["verdict"] == first["verdict"]
         assert res["findings"] == first["findings"]
         assert res["explanation"] == first["explanation"]
+        assert res["confidence"] == first["confidence"]
+
+
+@pytest.mark.asyncio
+async def test_takedown_determinism_five_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    import update_gate.runner as runner_mod
+    from update_gate.fetcher import fetch_npm_versions
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"versions": {"3.3.5": {"dist": {}}}})
+
+    async def _mock_npm(pkg, fv, tv, dest):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            return await fetch_npm_versions(pkg, fv, tv, dest, http_client=c)
+
+    monkeypatch.setattr(runner_mod, "fetch_npm_versions", _mock_npm)
+
+    results = [
+        await audit_package_update(
+            ecosystem="npm",
+            package="event-stream",
+            from_version="3.3.5",
+            to_version="3.3.6",
+        )
+        for _ in range(5)
+    ]
+    first = results[0]
+    assert first["verdict"] == "BLOCK"
+    assert first["findings"][0]["type"] == "registry_takedown"
+    for res in results[1:]:
+        assert res["verdict"] == first["verdict"]
+        assert res["findings"] == first["findings"]
+        assert res["explanation"] == first["explanation"]
+        assert res["confidence"] == first["confidence"]
 
 
 @pytest.mark.asyncio
