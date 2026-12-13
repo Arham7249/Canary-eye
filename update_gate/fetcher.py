@@ -28,10 +28,21 @@ class FetchedPair:
     dir_b: Path
     provenance_regression: bool = False
     yanked_reason: str | None = None
+    deprecated_reason: str | None = None
+    registry_metadata: dict[str, Any] | None = None
 
 
 class WithdrawnVersionError(LookupError):
     """Raised when a requested package or target version is missing/unpublished from the registry."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        finding_type: str = "registry_takedown",
+    ) -> None:
+        super().__init__(message)
+        self.finding_type = finding_type
 
 
 def _resolve_safe_extract_path(dest_root: Path, raw_name: str, *, strip_leading: bool) -> Path:
@@ -112,24 +123,31 @@ async def fetch_npm_versions(
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
             raise WithdrawnVersionError(
-                f"npm package '{package}' returned 404 (unpublished or removed from registry)"
+                f"npm package '{package}' returned 404 (unpublished or removed from registry)",
+                finding_type="package_removed",
             ) from exc
         raise
     versions = meta.get("versions", {})
     if from_version in versions and to_version not in versions:
         raise WithdrawnVersionError(
-            f"Target npm version '{package}@{to_version}' is missing/unpublished while '{from_version}' still exists (possible security takedown)"
+            f"Target npm version '{package}@{to_version}' is missing/unpublished while '{from_version}' still exists (possible security takedown)",
+            finding_type="registry_takedown",
         )
     if from_version not in versions or to_version not in versions:
         raise WithdrawnVersionError(
-            f"Requested npm versions {from_version}->{to_version} not found for '{package}'"
+            f"Requested npm versions {from_version}->{to_version} not found for '{package}'",
+            finding_type="registry_takedown",
         )
 
-    dist_a = versions[from_version].get("dist", {})
-    dist_b = versions[to_version].get("dist", {})
+    ver_a_meta = versions[from_version]
+    ver_b_meta = versions[to_version]
+    dist_a = ver_a_meta.get("dist", {})
+    dist_b = ver_b_meta.get("dist", {})
     provenance_regression = bool(dist_a.get("attestations")) and not bool(
         dist_b.get("attestations")
     )
+    deprecated_raw = ver_b_meta.get("deprecated")
+    deprecated_reason = str(deprecated_raw).strip() if deprecated_raw else None
 
     dir_a = dest_root / "a"
     dir_b = dest_root / "b"
@@ -142,6 +160,7 @@ async def fetch_npm_versions(
         dir_a=dir_a,
         dir_b=dir_b,
         provenance_regression=provenance_regression,
+        deprecated_reason=deprecated_reason,
     )
 
 
@@ -160,7 +179,8 @@ async def fetch_pypi_versions(
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
             raise WithdrawnVersionError(
-                f"PyPI package '{package}' returned 404 (removed from registry)"
+                f"PyPI package '{package}' returned 404 (removed from registry)",
+                finding_type="package_removed",
             ) from exc
         raise
     releases = meta.get("releases", {})
@@ -168,11 +188,13 @@ async def fetch_pypi_versions(
     files_b = releases.get(to_version, [])
     if files_a and not files_b:
         raise WithdrawnVersionError(
-            f"Target PyPI version '{package}=={to_version}' is missing/removed while '{from_version}' still exists (possible security takedown)"
+            f"Target PyPI version '{package}=={to_version}' is missing/removed while '{from_version}' still exists (possible security takedown)",
+            finding_type="registry_takedown",
         )
     if not files_a or not files_b:
         raise WithdrawnVersionError(
-            f"Requested PyPI versions {from_version}->{to_version} not found for '{package}'"
+            f"Requested PyPI versions {from_version}->{to_version} not found for '{package}'",
+            finding_type="registry_takedown",
         )
 
     pick_a = next((f for f in files_a if f.get("packagetype") == "sdist"), files_a[0])

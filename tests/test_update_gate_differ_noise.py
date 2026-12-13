@@ -112,26 +112,43 @@ def test_safe_extract_tar_skips_binary_files_for_size_budget(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_withdrawn_version_raises_instead_of_fabricating_review(monkeypatch) -> None:
+async def test_withdrawn_version_returns_block_takedown_and_timeout_returns_unaudited(
+    monkeypatch,
+) -> None:
+    import httpx
     from update_gate.fetcher import WithdrawnVersionError
     from update_gate.models import AuditRequest
     from update_gate.runner import run_audit_flow
-
-    async def _fake_fetch(*_args, **_kwargs):
-        raise WithdrawnVersionError(
-            "Target npm version 'event-stream@3.3.6' is missing/unpublished while '3.3.5' still exists"
-        )
-
     import update_gate.runner as runner_mod
 
-    monkeypatch.setattr(runner_mod, "fetch_npm_versions", _fake_fetch)
+    async def _fake_takedown(*_args, **_kwargs):
+        raise WithdrawnVersionError(
+            "Target npm version 'event-stream@3.3.6' is missing/unpublished while '3.3.5' still exists",
+            finding_type="registry_takedown",
+        )
+
+    monkeypatch.setattr(runner_mod, "fetch_npm_versions", _fake_takedown)
     req = AuditRequest(
         ecosystem="npm",
         package="event-stream",
         **{"from-version": "3.3.5", "to-version": "3.3.6"},
     )
-    with pytest.raises(WithdrawnVersionError, match="event-stream@3.3.6"):
-        await run_audit_flow(req)
+    record = await run_audit_flow(req)
+    assert record.status == "completed"
+    assert record.verdict == "BLOCK"
+    assert record.findings[0].type == "registry_takedown"
+    assert record.findings[0].severity == "critical"
+    assert record.safe_to_use is False
+
+    async def _fake_timeout(*_args, **_kwargs):
+        raise httpx.ReadTimeout("timed out")
+
+    monkeypatch.setattr(runner_mod, "fetch_npm_versions", _fake_timeout)
+    unaudited = await run_audit_flow(req)
+    assert unaudited.status == "UNAUDITED"
+    assert unaudited.verdict == "UNAUDITED"
+    assert unaudited.error_code == "registry_timeout"
+    assert unaudited.safe_to_use is False
 
 
 @pytest.mark.asyncio

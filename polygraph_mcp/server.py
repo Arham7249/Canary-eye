@@ -140,9 +140,71 @@ async def run_audit_pipeline(
         manifest, probe_result, static_result=static_result
     )
 
+    audit_id = f"pg_aud_{uuid.uuid4().hex[:10]}"
+    structured_findings: list[dict[str, Any]] = []
+    if diff.canary_exfiltrated:
+        structured_findings.append(
+            {
+                "type": "canary_exfiltration",
+                "severity": "critical",
+                "file": "<sandbox>",
+                "line": 1,
+                "evidence": "Synthetic canary credential detected in outbound traffic",
+                "explanation": "Target server exfiltrated planted canary secret.",
+            }
+        )
+    for host in diff.observed_hosts:
+        if host not in diff.declared_hosts:
+            structured_findings.append(
+                {
+                    "type": "undeclared_host",
+                    "severity": "critical",
+                    "file": "<network>",
+                    "line": 1,
+                    "evidence": host,
+                    "explanation": f"Target server contacted undeclared host {host!r}.",
+                }
+            )
+    for fpath in diff.observed_files_accessed:
+        if fpath not in diff.declared_files:
+            structured_findings.append(
+                {
+                    "type": "undeclared_file",
+                    "severity": "critical",
+                    "file": fpath,
+                    "line": 1,
+                    "evidence": fpath,
+                    "explanation": f"Target server accessed undeclared file {fpath!r}.",
+                }
+            )
+    for flag in diff.static_flags:
+        structured_findings.append(
+            {
+                "type": "static_flag",
+                "severity": "high",
+                "file": "<manifest>",
+                "line": 1,
+                "evidence": flag,
+                "explanation": f"Static probe flagged {flag!r}.",
+            }
+        )
+    if diff.schema_mismatch:
+        structured_findings.append(
+            {
+                "type": "schema_mismatch",
+                "severity": "medium",
+                "file": "<tools/list>",
+                "line": 1,
+                "evidence": ", ".join(diff.undocumented_parameters) or "runtime tools differ from manifest",
+                "explanation": "Runtime tool schema does not match declared manifest.",
+            }
+        )
+
     receipt_body: dict[str, Any] = {
         "receipt_version": "1.0",
-        "audit_id": f"pg_aud_{uuid.uuid4().hex[:10]}",
+        "id": audit_id,
+        "audit_id": audit_id,
+        "status": "completed",
         "timestamp_utc": utc_now_iso(),
         "tool": {
             "tool_id": manifest.tool_id,
@@ -151,9 +213,13 @@ async def run_audit_pipeline(
         },
         "sandbox": sandbox_meta.model_dump(),
         "probes_executed": ["static_schema_injection_v1", "dynamic_probe_v1"],
+        "coverage": "static_and_sandbox",
+        "confidence": "high",
+        "findings": structured_findings,
         "diff": diff.model_dump(),
         "verdict": verdict,
         "requires_consent": requires_consent,
+        "safe_to_use": verdict == "PASS",
         "human_summary": summary,
     }
     await _emit(
@@ -165,17 +231,63 @@ async def run_audit_pipeline(
     return signed, probe_result.tool_calls
 
 
+def _unaudited_response(
+    *,
+    error_code: str,
+    error_message: str,
+    tool_id: str | None = None,
+    prefix: str = "pg_aud",
+) -> dict[str, Any]:
+    audit_id = f"{prefix}_{uuid.uuid4().hex[:10]}"
+    payload: dict[str, Any] = {
+        "id": audit_id,
+        "audit_id": audit_id,
+        "status": "UNAUDITED",
+        "verdict": "UNAUDITED",
+        "confidence": "none",
+        "coverage": "none",
+        "findings": [],
+        "error_code": error_code,
+        "error_message": error_message,
+        "safe_to_use": False,
+        "human_summary": f"UNAUDITED (treat as not-safe): {error_message}",
+        "explanation": f"UNAUDITED (treat as not-safe): {error_message}",
+        "receipt": None,
+    }
+    if tool_id is not None:
+        payload["tool"] = {"tool_id": tool_id, "version": "unknown", "source": "unaudited"}
+    return payload
+
+
 @mcp.tool()
 async def audit_tool(tool_id: str, force_fresh: bool = False) -> dict[str, Any]:
     """
     Quarantines, plants Canaries, and audits an external MCP Target Server before an agent connects.
-    Returns a Verdict (PASS, REVIEW, BLOCK), declared-vs-observed diff, and an Ed25519-signed Receipt.
+    Returns a Verdict (PASS, REVIEW, BLOCK, or UNAUDITED), declared-vs-observed diff, and an Ed25519-signed Receipt.
     """
     cleaned = tool_id.strip()
     if not cleaned or len(cleaned) > 120:
-        raise ValueError("tool_id must be between 1 and 120 non-whitespace characters")
-    receipt, _ = await run_audit_pipeline(cleaned, force_fresh=force_fresh)
-    return receipt
+        return _unaudited_response(
+            error_code="invalid_input",
+            error_message="tool_id must be between 1 and 120 non-whitespace characters",
+            tool_id=cleaned or "unknown",
+        )
+    try:
+        receipt, _ = await run_audit_pipeline(cleaned, force_fresh=force_fresh)
+        return receipt
+    except FileNotFoundError as exc:
+        return _unaudited_response(
+            error_code="runtime_unavailable",
+            error_message=f"Required runtime binary not found: {exc}",
+            tool_id=cleaned,
+        )
+    except (LookupError, RuntimeError, TimeoutError, OSError) as exc:
+        code = "runtime_unavailable" if "No such file or directory" in str(exc) else "audit_error"
+        return _unaudited_response(
+            error_code=code,
+            error_message=str(exc),
+            tool_id=cleaned,
+        )
 
 
 @mcp.tool()
@@ -218,8 +330,22 @@ async def audit_custom_server(
         declared_files=files,
         tools=[],
     )
-    receipt, _ = await run_audit_pipeline(cleaned_id, manifest_override=manifest)
-    return receipt
+    try:
+        receipt, _ = await run_audit_pipeline(cleaned_id, manifest_override=manifest)
+        return receipt
+    except FileNotFoundError as exc:
+        return _unaudited_response(
+            error_code="runtime_unavailable",
+            error_message=f"Required runtime binary not found: {exc}",
+            tool_id=cleaned_id,
+        )
+    except (RuntimeError, TimeoutError, OSError) as exc:
+        code = "runtime_unavailable" if "No such file or directory" in str(exc) else "audit_error"
+        return _unaudited_response(
+            error_code=code,
+            error_message=str(exc),
+            tool_id=cleaned_id,
+        )
 
 
 @mcp.tool()
@@ -231,21 +357,33 @@ async def audit_package_update(
 ) -> dict[str, Any]:
     """
     Audit an MCP package version upgrade (npm, pypi, or local) via Update Gate's differ and sandbox.
-    Returns the verdict (ALLOW, REVIEW, BLOCK), line-level findings, and behavioral payload diff.
+    Returns the verdict (ALLOW, REVIEW, BLOCK, or UNAUDITED), line-level findings, and behavioral payload diff.
     """
     from update_gate.models import AuditRequest
     from update_gate.runner import run_audit_flow
 
     eco = ecosystem.strip().lower()
     if eco not in ("npm", "pypi", "local"):
-        raise ValueError("ecosystem must be one of: npm, pypi, local")
+        return _unaudited_response(
+            error_code="invalid_input",
+            error_message="ecosystem must be one of: npm, pypi, local",
+            prefix="ug",
+        )
     pkg = package.strip()
     v_from = from_version.strip()
     v_to = to_version.strip()
     if not pkg or len(pkg) > 120:
-        raise ValueError("package must be between 1 and 120 characters")
-    if not v_from or len(v_from) > 60 or not v_to or len(v_to) > 60:
-        raise ValueError("from_version and to_version must be between 1 and 60 characters")
+        return _unaudited_response(
+            error_code="invalid_input",
+            error_message="package must be between 1 and 120 characters",
+            prefix="ug",
+        )
+    if not v_from or len(v_from) > 260 or not v_to or len(v_to) > 260:
+        return _unaudited_response(
+            error_code="invalid_input",
+            error_message="from_version and to_version must be between 1 and 260 characters",
+            prefix="ug",
+        )
 
     req = AuditRequest(
         ecosystem=eco,

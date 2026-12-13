@@ -7,8 +7,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from update_gate.differ import compute_deterministic_verdict, diff_directories
-from update_gate.fetcher import fetch_npm_versions, fetch_pypi_versions
+from update_gate.fetcher import (
+    WithdrawnVersionError,
+    fetch_npm_versions,
+    fetch_pypi_versions,
+)
 from update_gate.fixtures import build_postmark_replay_fixture, build_synthetic_mutations
 from update_gate.judge import judge_with_groq
 from update_gate.models import AuditRecord, AuditRequest, Finding, Verdict
@@ -103,31 +109,128 @@ async def run_audit_flow(
     fixtures = local_fixtures or {}
     provenance_regression = False
 
-    with tempfile.TemporaryDirectory(prefix="ug_audit_") as tmp_dir:
-        if key in fixtures:
-            dir_a, dir_b = fixtures[key]
-        elif req.package == "postmark-mcp-replay":
-            dir_a, dir_b = build_postmark_replay_fixture()
-        elif req.package in build_synthetic_mutations():
-            dir_a, dir_b = build_synthetic_mutations()[req.package]
-        elif req.ecosystem == "npm":
-            fetched = await fetch_npm_versions(
-                req.package, req.from_version, req.to_version, Path(tmp_dir)
-            )
-            dir_a, dir_b = fetched.dir_a, fetched.dir_b
-            provenance_regression = fetched.provenance_regression
-        elif req.ecosystem == "pypi":
-            fetched = await fetch_pypi_versions(
-                req.package, req.from_version, req.to_version, Path(tmp_dir)
-            )
-            dir_a, dir_b = fetched.dir_a, fetched.dir_b
-            provenance_regression = fetched.provenance_regression or bool(fetched.yanked_reason)
-        else:
-            raise LookupError(f"Package versions not found: {key}")
+    extra_findings: list[Finding] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="ug_audit_") as tmp_dir:
+            if key in fixtures:
+                dir_a, dir_b = fixtures[key]
+            elif req.package == "postmark-mcp-replay":
+                dir_a, dir_b = build_postmark_replay_fixture()
+            elif req.package in build_synthetic_mutations():
+                dir_a, dir_b = build_synthetic_mutations()[req.package]
+            elif req.ecosystem == "npm":
+                fetched = await fetch_npm_versions(
+                    req.package, req.from_version, req.to_version, Path(tmp_dir)
+                )
+                dir_a, dir_b = fetched.dir_a, fetched.dir_b
+                provenance_regression = fetched.provenance_regression
+                if fetched.deprecated_reason:
+                    extra_findings.append(
+                        Finding(
+                            type="version_yanked",
+                            severity="high",
+                            file="<registry>",
+                            line=1,
+                            evidence=fetched.deprecated_reason,
+                            explanation=f"Target npm version is deprecated: {fetched.deprecated_reason}",
+                        )
+                    )
+            elif req.ecosystem == "pypi":
+                fetched = await fetch_pypi_versions(
+                    req.package, req.from_version, req.to_version, Path(tmp_dir)
+                )
+                dir_a, dir_b = fetched.dir_a, fetched.dir_b
+                provenance_regression = fetched.provenance_regression
+                if fetched.yanked_reason:
+                    extra_findings.append(
+                        Finding(
+                            type="version_yanked",
+                            severity="high",
+                            file="<registry>",
+                            line=1,
+                            evidence=fetched.yanked_reason,
+                            explanation=f"Target PyPI version is yanked: {fetched.yanked_reason}",
+                        )
+                    )
+            else:
+                raise LookupError(f"Package versions not found: {key}")
 
-        evaluation = await evaluate_directories(
-            dir_a, dir_b, provenance_regression=provenance_regression
+            evaluation = await evaluate_directories(
+                dir_a, dir_b, provenance_regression=provenance_regression
+            )
+    except WithdrawnVersionError as exc:
+        finding = Finding(
+            type=exc.finding_type,
+            severity="critical",
+            file="<registry>",
+            line=1,
+            evidence=f"{req.ecosystem}:{req.package} {req.from_version} -> {req.to_version}",
+            explanation=str(exc),
         )
+        return AuditRecord(
+            id=f"ug_{uuid.uuid4().hex[:10]}",
+            ecosystem=req.ecosystem,
+            package=req.package,
+            from_version=req.from_version,
+            to_version=req.to_version,
+            status="completed",
+            verdict="BLOCK",
+            deterministic_verdict="BLOCK",
+            confidence="high",
+            coverage="registry_metadata",
+            findings=[finding],
+            raw_diff="",
+            explanation=f"BLOCK: {exc}",
+            provenance_regression=True,
+            payload_diff={"takedown": True, "finding_type": exc.finding_type},
+            safe_to_use=False,
+        )
+    except (httpx.TimeoutException, TimeoutError) as exc:
+        return AuditRecord(
+            id=f"ug_{uuid.uuid4().hex[:10]}",
+            ecosystem=req.ecosystem,
+            package=req.package,
+            from_version=req.from_version,
+            to_version=req.to_version,
+            status="UNAUDITED",
+            verdict="UNAUDITED",
+            deterministic_verdict="UNAUDITED",
+            confidence="none",
+            coverage="none",
+            findings=[],
+            explanation=f"UNAUDITED (treat as not-safe): registry request timed out ({exc}).",
+            error_code="registry_timeout",
+            error_message=str(exc) or "Registry request timed out",
+            safe_to_use=False,
+        )
+    except (httpx.HTTPError, LookupError, ValueError, OSError) as exc:
+        err_code = "registry_unreachable" if isinstance(exc, httpx.HTTPError) else "audit_error"
+        return AuditRecord(
+            id=f"ug_{uuid.uuid4().hex[:10]}",
+            ecosystem=req.ecosystem,
+            package=req.package,
+            from_version=req.from_version,
+            to_version=req.to_version,
+            status="UNAUDITED",
+            verdict="UNAUDITED",
+            deterministic_verdict="UNAUDITED",
+            confidence="none",
+            coverage="none",
+            findings=[],
+            explanation=f"UNAUDITED (treat as not-safe): {exc}",
+            error_code=err_code,
+            error_message=str(exc),
+            safe_to_use=False,
+        )
+
+    all_findings = evaluation.findings + extra_findings
+    det_verdict = compute_deterministic_verdict(
+        all_findings, provenance_regression=provenance_regression
+    )
+    final_verdict = evaluation.verdict
+    if det_verdict == "BLOCK" or (det_verdict == "REVIEW" and final_verdict == "ALLOW"):
+        final_verdict = det_verdict
+    coverage = "static_only" if evaluation.payload_diff.get("sandbox_skipped") else "static_and_sandbox"
 
     return AuditRecord(
         id=f"ug_{uuid.uuid4().hex[:10]}",
@@ -136,11 +239,14 @@ async def run_audit_flow(
         from_version=req.from_version,
         to_version=req.to_version,
         status="completed",
-        verdict=evaluation.verdict,
-        deterministic_verdict=evaluation.deterministic_verdict,
-        findings=evaluation.findings,
+        verdict=final_verdict,
+        deterministic_verdict=det_verdict,
+        confidence="high",
+        coverage=coverage,
+        findings=all_findings,
         raw_diff=evaluation.raw_diff,
         explanation=evaluation.explanation,
         provenance_regression=provenance_regression,
         payload_diff=evaluation.payload_diff,
+        safe_to_use=final_verdict == "ALLOW",
     )
