@@ -19,10 +19,21 @@ jobs:
           python-version: "3.11"
       - name: Install package and dev dependencies
         run: pip install -e ".[dev]"
-      - name: Run full test suite (including corpus and determinism)
-        run: python -m pytest -q
-      - name: Run regression corpus and determinism checks
-        run: python -m pytest -q tests/test_update_gate_corpus.py tests/test_determinism.py tests/test_host_and_file_validation.py tests/test_behavioral_auditing.py tests/test_provenance_signals.py tests/test_security_invariants_guard.py
+      - name: Run unit, corpus, and determinism tests
+        run: python -m pytest -q -m "not integration"
+      - name: Run one-command verification suite
+        run: python -m polygraph_mcp.verify
+
+  docker-integration:
+    name: docker sandbox integration
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build sandbox image with Node and uvx
+        run: bash scripts/setup_sandbox.sh
+      - name: Run integration tests inside sandbox image
+        run: docker run --rm canaryeye-sandbox:latest python -m polygraph_mcp.server --check
 
   web:
     name: web build
