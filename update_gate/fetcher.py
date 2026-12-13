@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import io
+import re
 import tarfile
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import httpx
 
@@ -29,7 +32,77 @@ class FetchedPair:
     provenance_regression: bool = False
     yanked_reason: str | None = None
     deprecated_reason: str | None = None
-    registry_metadata: dict[str, Any] | None = None
+    registry_signals: list[dict[str, str]] = field(default_factory=list)
+
+
+def _parse_iso_dt(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _major_version(ver: str) -> int | None:
+    m = re.match(r"^v?(\d+)", ver.strip())
+    return int(m.group(1)) if m else None
+
+
+def _collect_release_signals(
+    *,
+    from_version: str,
+    to_version: str,
+    time_a: str | None,
+    time_b: str | None,
+    publisher_a: str | None,
+    publisher_b: str | None,
+    provenance_regression: bool,
+) -> list[dict[str, str]]:
+    signals: list[dict[str, str]] = []
+    if provenance_regression:
+        signals.append(
+            {
+                "type": "provenance_regression",
+                "severity": "high",
+                "evidence": f"Attestations/provenance present on {from_version} but missing on {to_version}",
+                "explanation": "Release dropped build provenance/attestations compared to the previous version.",
+            }
+        )
+    if publisher_a and publisher_b and publisher_a != publisher_b:
+        signals.append(
+            {
+                "type": "maintainer_change",
+                "severity": "high",
+                "evidence": f"publisher changed: {publisher_a} -> {publisher_b}",
+                "explanation": f"Package publisher changed from {publisher_a!r} to {publisher_b!r}.",
+            }
+        )
+    dt_a = _parse_iso_dt(time_a)
+    dt_b = _parse_iso_dt(time_b)
+    if dt_a and dt_b:
+        gap_days = (dt_b - dt_a).days
+        if gap_days >= 365:
+            signals.append(
+                {
+                    "type": "release_gap",
+                    "severity": "medium",
+                    "evidence": f"{gap_days} days between {from_version} and {to_version}",
+                    "explanation": f"Long dormancy gap ({gap_days} days) before release {to_version}.",
+                }
+            )
+    maj_a = _major_version(from_version)
+    maj_b = _major_version(to_version)
+    if maj_a is not None and maj_b is not None and (maj_b - maj_a) >= 10:
+        signals.append(
+            {
+                "type": "abnormal_version",
+                "severity": "medium",
+                "evidence": f"major version jump: {from_version} -> {to_version}",
+                "explanation": f"Unusually large major version jump ({from_version} -> {to_version}).",
+            }
+        )
+    return signals
 
 
 class WithdrawnVersionError(LookupError):
@@ -148,6 +221,18 @@ async def fetch_npm_versions(
     )
     deprecated_raw = ver_b_meta.get("deprecated")
     deprecated_reason = str(deprecated_raw).strip() if deprecated_raw else None
+    time_map = meta.get("time") or {}
+    pub_a = ((ver_a_meta.get("_npmUser") or {}).get("name") or "").strip() or None
+    pub_b = ((ver_b_meta.get("_npmUser") or {}).get("name") or "").strip() or None
+    signals = _collect_release_signals(
+        from_version=from_version,
+        to_version=to_version,
+        time_a=time_map.get(from_version),
+        time_b=time_map.get(to_version),
+        publisher_a=pub_a,
+        publisher_b=pub_b,
+        provenance_regression=provenance_regression,
+    )
 
     dir_a = dest_root / "a"
     dir_b = dest_root / "b"
@@ -161,6 +246,7 @@ async def fetch_npm_versions(
         dir_b=dir_b,
         provenance_regression=provenance_regression,
         deprecated_reason=deprecated_reason,
+        registry_signals=signals,
     )
 
 
@@ -206,6 +292,15 @@ async def fetch_pypi_versions(
     yanked_reason: str | None = None
     if pick_b.get("yanked"):
         yanked_reason = str(pick_b.get("yanked_reason") or "Target release was yanked on PyPI")
+    signals = _collect_release_signals(
+        from_version=from_version,
+        to_version=to_version,
+        time_a=pick_a.get("upload_time_iso_8601"),
+        time_b=pick_b.get("upload_time_iso_8601"),
+        publisher_a=None,
+        publisher_b=None,
+        provenance_regression=provenance_regression,
+    )
 
     dir_a = dest_root / "a"
     dir_b = dest_root / "b"
@@ -224,4 +319,5 @@ async def fetch_pypi_versions(
         dir_b=dir_b,
         provenance_regression=provenance_regression,
         yanked_reason=yanked_reason,
+        registry_signals=signals,
     )

@@ -168,6 +168,17 @@ async def run_audit_flow(
                 )
                 dir_a, dir_b = fetched.dir_a, fetched.dir_b
                 provenance_regression = fetched.provenance_regression
+                for sig in fetched.registry_signals:
+                    extra_findings.append(
+                        Finding(
+                            type=sig["type"],
+                            severity=sig["severity"],  # type: ignore[arg-type]
+                            file="<registry>",
+                            line=1,
+                            evidence=sig["evidence"],
+                            explanation=sig["explanation"],
+                        )
+                    )
                 if fetched.deprecated_reason:
                     extra_findings.append(
                         Finding(
@@ -185,6 +196,17 @@ async def run_audit_flow(
                 )
                 dir_a, dir_b = fetched.dir_a, fetched.dir_b
                 provenance_regression = fetched.provenance_regression
+                for sig in fetched.registry_signals:
+                    extra_findings.append(
+                        Finding(
+                            type=sig["type"],
+                            severity=sig["severity"],  # type: ignore[arg-type]
+                            file="<registry>",
+                            line=1,
+                            evidence=sig["evidence"],
+                            explanation=sig["explanation"],
+                        )
+                    )
                 if fetched.yanked_reason:
                     extra_findings.append(
                         Finding(
