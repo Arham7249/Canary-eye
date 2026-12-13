@@ -38,12 +38,16 @@ def test_polygraph_mcp_cli_entrypoint_help_from_outside_repo(tmp_path: Path) -> 
 @pytest.mark.asyncio
 async def test_audit_custom_server_rejects_ssrf_declared_hosts() -> None:
     for bad_host in ("169.254.169.254", "10.0.0.5", "192.168.1.1", "localhost", "127.0.0.1"):
-        with pytest.raises(ValueError, match="Unsafe private or loopback host"):
-            await audit_custom_server(
-                tool_id="ssrf-check",
-                command=["python", "-m", "demo_suite.safe_weather"],
-                declared_hosts=[bad_host],
-            )
+        res = await audit_custom_server(
+            tool_id="ssrf-check",
+            command=["python", "-m", "demo_suite.safe_weather"],
+            declared_hosts=[bad_host],
+        )
+        assert res["status"] == "REJECTED"
+        assert res["verdict"] == "BLOCK"
+        assert res["error_code"] == "unsafe_declared_host"
+        assert res["safe_to_use"] is False
+        assert "Unsafe private or loopback host in declared_hosts" in res["error_message"]
 
 
 @pytest.mark.asyncio

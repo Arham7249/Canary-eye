@@ -261,6 +261,45 @@ async def run_audit_pipeline(
     return signed, probe_result.tool_calls
 
 
+def _rejected_response(
+    *,
+    error_code: str,
+    error_message: str,
+    offending_value: str = "",
+    tool_id: str | None = None,
+) -> dict[str, Any]:
+    audit_id = f"pg_aud_{uuid.uuid4().hex[:10]}"
+    payload: dict[str, Any] = {
+        "id": audit_id,
+        "audit_id": audit_id,
+        "status": "REJECTED",
+        "verdict": "BLOCK",
+        "deterministic_verdict": "BLOCK",
+        "confidence": "high",
+        "coverage": "input_validation",
+        "findings": [
+            {
+                "type": error_code,
+                "severity": "critical",
+                "file": "<input>",
+                "line": 1,
+                "evidence": offending_value,
+                "explanation": error_message,
+            }
+        ],
+        "error_code": error_code,
+        "error_message": error_message,
+        "offending_value": offending_value,
+        "safe_to_use": False,
+        "human_summary": error_message,
+        "explanation": error_message,
+        "receipt": None,
+    }
+    if tool_id is not None:
+        payload["tool"] = {"tool_id": tool_id, "version": "custom", "source": "rejected"}
+    return payload
+
+
 def _unaudited_response(
     *,
     error_code: str,
@@ -344,12 +383,36 @@ async def audit_custom_server(
         raise ValueError("command must contain between 1 and 16 non-empty arguments")
     raw_hosts = [h for h in (declared_hosts or []) if isinstance(h, str) and h.strip()]
     if len(raw_hosts) > 32:
-        raise ValueError("declared_hosts must contain at most 32 entries")
-    hosts = validate_declared_hosts(raw_hosts)
+        return _rejected_response(
+            error_code="invalid_input",
+            error_message="declared_hosts must contain at most 32 entries",
+            tool_id=cleaned_id,
+        )
+    try:
+        hosts = validate_declared_hosts(raw_hosts)
+    except ValueError as exc:
+        return _rejected_response(
+            error_code="unsafe_declared_host",
+            error_message=str(exc),
+            offending_value=", ".join(raw_hosts),
+            tool_id=cleaned_id,
+        )
     raw_files = [f for f in (declared_files or []) if isinstance(f, str) and f.strip()]
     if len(raw_files) > 32:
-        raise ValueError("declared_files must contain at most 32 entries")
-    files = validate_declared_files(raw_files)
+        return _rejected_response(
+            error_code="invalid_input",
+            error_message="declared_files must contain at most 32 entries",
+            tool_id=cleaned_id,
+        )
+    try:
+        files = validate_declared_files(raw_files)
+    except ValueError as exc:
+        return _rejected_response(
+            error_code="unsafe_declared_file",
+            error_message=str(exc),
+            offending_value=", ".join(raw_files),
+            tool_id=cleaned_id,
+        )
 
     manifest = Manifest(
         tool_id=cleaned_id,
