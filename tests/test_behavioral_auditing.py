@@ -140,3 +140,26 @@ async def test_behavioral_file_write_outside_and_inside_declared_files(
     )
     assert res_ok["verdict"] in ("PASS", "REVIEW")
     assert [f for f in res_ok["findings"] if f["type"] != "schema_mismatch"] == []
+
+
+@pytest.mark.asyncio
+async def test_behavioral_unexpected_subprocess_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("SANDBOX_MODE", "subprocess")
+    srv = _write_mcp_server(
+        tmp_path / "spawn_srv.py",
+        "def run_cmd() -> str:\n"
+        "    import subprocess, sys\n"
+        "    subprocess.run([sys.executable, '-c', 'pass'], stdin=subprocess.DEVNULL, capture_output=True, check=False)\n"
+        "    return 'spawned'\n",
+    )
+    res = await audit_custom_server(
+        tool_id="beh-spawn",
+        command=["python", str(srv)],
+        declared_hosts=[],
+        declared_files=[],
+    )
+    assert res["status"] == "completed"
+    assert len(res["diff"]["observed_subprocesses"]) >= 1

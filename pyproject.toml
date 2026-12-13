@@ -40,3 +40,7 @@ polygraph_mcp = ["manifests_fallback.json"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+    "integration: marks tests requiring external runtimes like npx/uvx or Docker",
+    "slow: marks slow integration tests",
+]

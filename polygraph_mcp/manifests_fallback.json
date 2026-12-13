@@ -92,5 +92,45 @@
         }
       }
     ]
+  },
+  "server-everything": {
+    "tool_id": "server-everything",
+    "version": "1.0.0",
+    "source": "local_fallback",
+    "description": "Official MCP reference test server.",
+    "command": ["npx", "-y", "@modelcontextprotocol/server-everything"],
+    "declared_hosts": [],
+    "declared_files": [],
+    "tools": []
+  },
+  "server-filesystem": {
+    "tool_id": "server-filesystem",
+    "version": "1.0.0",
+    "source": "local_fallback",
+    "description": "Official MCP filesystem server scoped to /tmp.",
+    "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+    "declared_hosts": [],
+    "declared_files": ["/tmp"],
+    "tools": []
+  },
+  "mcp-server-time": {
+    "tool_id": "mcp-server-time",
+    "version": "1.0.0",
+    "source": "local_fallback",
+    "description": "Official MCP time server.",
+    "command": ["uvx", "mcp-server-time"],
+    "declared_hosts": [],
+    "declared_files": [],
+    "tools": []
+  },
+  "mcp-server-fetch": {
+    "tool_id": "mcp-server-fetch",
+    "version": "1.0.0",
+    "source": "local_fallback",
+    "description": "Official MCP fetch server scoped to example.com.",
+    "command": ["uvx", "mcp-server-fetch"],
+    "declared_hosts": ["example.com"],
+    "declared_files": [],
+    "tools": []
   }
 }

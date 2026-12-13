@@ -21,7 +21,11 @@ from polygraph_mcp.receipt_store import get_receipt_store
 from polygraph_mcp.security import is_production_env
 from polygraph_mcp.sandbox_runner import create_sandbox, utc_now_iso
 from polygraph_mcp.verdict import compute_verdict, sign_receipt
-from polygraph_mcp.wellknown_client import resolve_manifest
+from polygraph_mcp.wellknown_client import (
+    RegistryUnavailableError,
+    ToolNotFoundError,
+    resolve_manifest,
+)
 
 mcp = FastMCP("canaryeye")
 
@@ -308,25 +312,27 @@ def _unaudited_response(
     error_message: str,
     tool_id: str | None = None,
     prefix: str = "pg_aud",
+    status: str = "UNAUDITED",
 ) -> dict[str, Any]:
     audit_id = f"{prefix}_{uuid.uuid4().hex[:10]}"
     payload: dict[str, Any] = {
         "id": audit_id,
         "audit_id": audit_id,
-        "status": "UNAUDITED",
+        "status": status,
         "verdict": "UNAUDITED",
+        "deterministic_verdict": "UNAUDITED",
         "confidence": "none",
         "coverage": "none",
         "findings": [],
         "error_code": error_code,
         "error_message": error_message,
         "safe_to_use": False,
-        "human_summary": f"UNAUDITED (treat as not-safe): {error_message}",
-        "explanation": f"UNAUDITED (treat as not-safe): {error_message}",
+        "human_summary": f"{status} (treat as not-safe): {error_message}",
+        "explanation": f"{status} (treat as not-safe): {error_message}",
         "receipt": None,
     }
     if tool_id is not None:
-        payload["tool"] = {"tool_id": tool_id, "version": "unknown", "source": "unaudited"}
+        payload["tool"] = {"tool_id": tool_id, "version": "unknown", "source": status.lower()}
     return payload
 
 
@@ -346,6 +352,20 @@ async def audit_tool(tool_id: str, force_fresh: bool = False) -> dict[str, Any]:
     try:
         receipt, _ = await run_audit_pipeline(cleaned, force_fresh=force_fresh)
         return receipt
+    except ToolNotFoundError as exc:
+        return _unaudited_response(
+            error_code="tool_not_found",
+            error_message=str(exc),
+            tool_id=cleaned,
+            status="NOT_FOUND",
+        )
+    except RegistryUnavailableError as exc:
+        return _unaudited_response(
+            error_code="registry_unreachable",
+            error_message=str(exc),
+            tool_id=cleaned,
+            status="UNAUDITED",
+        )
     except FileNotFoundError as exc:
         return _unaudited_response(
             error_code="runtime_unavailable",
