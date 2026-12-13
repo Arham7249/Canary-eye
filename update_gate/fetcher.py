@@ -53,10 +53,12 @@ def _collect_release_signals(
     *,
     from_version: str,
     to_version: str,
-    time_a: str | None,
+    prev_version: str | None,
+    time_prev: str | None,
     time_b: str | None,
     publisher_a: str | None,
     publisher_b: str | None,
+    known_maintainers: set[str] | None = None,
     provenance_regression: bool,
 ) -> list[dict[str, str]]:
     signals: list[dict[str, str]] = []
@@ -69,26 +71,38 @@ def _collect_release_signals(
                 "explanation": "Release dropped build provenance/attestations compared to the previous version.",
             }
         )
-    if publisher_a and publisher_b and publisher_a != publisher_b:
-        signals.append(
-            {
-                "type": "maintainer_change",
-                "severity": "high",
-                "evidence": f"publisher changed: {publisher_a} -> {publisher_b}",
-                "explanation": f"Package publisher changed from {publisher_a!r} to {publisher_b!r}.",
-            }
-        )
-    dt_a = _parse_iso_dt(time_a)
+    if publisher_b and publisher_a and publisher_b != publisher_a:
+        known = known_maintainers or set()
+        if publisher_b in known:
+            signals.append(
+                {
+                    "type": "maintainer_change",
+                    "severity": "low",
+                    "evidence": f"publisher changed within existing maintainers: {publisher_a} -> {publisher_b}",
+                    "explanation": f"Release published by existing maintainer {publisher_b!r} (previously {publisher_a!r}).",
+                }
+            )
+        else:
+            signals.append(
+                {
+                    "type": "maintainer_change",
+                    "severity": "low",
+                    "new_publisher": "true",
+                    "evidence": f"new publisher not in maintainers: {publisher_a} -> {publisher_b}",
+                    "explanation": f"Package publisher {publisher_b!r} is new to this package (previously {publisher_a!r}).",
+                }
+            )
+    dt_prev = _parse_iso_dt(time_prev)
     dt_b = _parse_iso_dt(time_b)
-    if dt_a and dt_b:
-        gap_days = (dt_b - dt_a).days
+    if dt_prev and dt_b:
+        gap_days = (dt_b - dt_prev).days
         if gap_days >= 365:
             signals.append(
                 {
                     "type": "release_gap",
-                    "severity": "medium",
-                    "evidence": f"{gap_days} days between {from_version} and {to_version}",
-                    "explanation": f"Long dormancy gap ({gap_days} days) before release {to_version}.",
+                    "severity": "low",
+                    "evidence": f"{gap_days} days since immediately preceding release {prev_version or from_version}",
+                    "explanation": f"Informational: {gap_days} days since immediately preceding release {prev_version or from_version}.",
                 }
             )
     maj_a = _major_version(from_version)
@@ -224,13 +238,44 @@ async def fetch_npm_versions(
     time_map = meta.get("time") or {}
     pub_a = ((ver_a_meta.get("_npmUser") or {}).get("name") or "").strip() or None
     pub_b = ((ver_b_meta.get("_npmUser") or {}).get("name") or "").strip() or None
+
+    known_maintainers: set[str] = set()
+    for m in meta.get("maintainers") or []:
+        if isinstance(m, dict) and m.get("name"):
+            known_maintainers.add(str(m["name"]).strip())
+
+    # Find immediately preceding release before to_version and collect prior publishers.
+    timed_versions: list[tuple[datetime, str]] = []
+    for ver_key, raw_ts in time_map.items():
+        if ver_key in ("created", "modified") or ver_key not in versions:
+            continue
+        dt = _parse_iso_dt(raw_ts)
+        if dt is not None:
+            timed_versions.append((dt, ver_key))
+    timed_versions.sort(key=lambda item: item[0])
+
+    dt_b = _parse_iso_dt(time_map.get(to_version))
+    prev_version: str | None = None
+    time_prev: str | None = None
+    for dt_v, v_name in timed_versions:
+        if v_name == to_version:
+            break
+        if dt_b is None or dt_v <= dt_b:
+            prev_version = v_name
+            time_prev = time_map.get(v_name)
+            prior_pub = ((versions[v_name].get("_npmUser") or {}).get("name") or "").strip()
+            if prior_pub:
+                known_maintainers.add(prior_pub)
+
     signals = _collect_release_signals(
         from_version=from_version,
         to_version=to_version,
-        time_a=time_map.get(from_version),
+        prev_version=prev_version,
+        time_prev=time_prev,
         time_b=time_map.get(to_version),
         publisher_a=pub_a,
         publisher_b=pub_b,
+        known_maintainers=known_maintainers,
         provenance_regression=provenance_regression,
     )
 
@@ -292,10 +337,30 @@ async def fetch_pypi_versions(
     yanked_reason: str | None = None
     if pick_b.get("yanked"):
         yanked_reason = str(pick_b.get("yanked_reason") or "Target release was yanked on PyPI")
+
+    # Find immediately preceding PyPI release before to_version by upload_time_iso_8601.
+    timed_pypi: list[tuple[datetime, str, str]] = []
+    for rel_ver, rel_files in releases.items():
+        if not rel_files:
+            continue
+        ts = rel_files[0].get("upload_time_iso_8601")
+        dt = _parse_iso_dt(ts)
+        if dt is not None and ts:
+            timed_pypi.append((dt, rel_ver, ts))
+    timed_pypi.sort(key=lambda item: item[0])
+    prev_pypi_ver: str | None = None
+    prev_pypi_ts: str | None = None
+    for _, r_ver, r_ts in timed_pypi:
+        if r_ver == to_version:
+            break
+        prev_pypi_ver = r_ver
+        prev_pypi_ts = r_ts
+
     signals = _collect_release_signals(
         from_version=from_version,
         to_version=to_version,
-        time_a=pick_a.get("upload_time_iso_8601"),
+        prev_version=prev_pypi_ver,
+        time_prev=prev_pypi_ts,
         time_b=pick_b.get("upload_time_iso_8601"),
         publisher_a=None,
         publisher_b=None,

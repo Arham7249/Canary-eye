@@ -148,6 +148,7 @@ async def run_audit_flow(
     provenance_regression = False
 
     extra_findings: list[Finding] = []
+    pending_signals: list[dict[str, str]] = []
     try:
         with tempfile.TemporaryDirectory(prefix="ug_audit_") as tmp_dir:
             if key in fixtures:
@@ -168,17 +169,7 @@ async def run_audit_flow(
                 )
                 dir_a, dir_b = fetched.dir_a, fetched.dir_b
                 provenance_regression = fetched.provenance_regression
-                for sig in fetched.registry_signals:
-                    extra_findings.append(
-                        Finding(
-                            type=sig["type"],
-                            severity=sig["severity"],  # type: ignore[arg-type]
-                            file="<registry>",
-                            line=1,
-                            evidence=sig["evidence"],
-                            explanation=sig["explanation"],
-                        )
-                    )
+                pending_signals = list(fetched.registry_signals)
                 if fetched.deprecated_reason:
                     extra_findings.append(
                         Finding(
@@ -196,17 +187,7 @@ async def run_audit_flow(
                 )
                 dir_a, dir_b = fetched.dir_a, fetched.dir_b
                 provenance_regression = fetched.provenance_regression
-                for sig in fetched.registry_signals:
-                    extra_findings.append(
-                        Finding(
-                            type=sig["type"],
-                            severity=sig["severity"],  # type: ignore[arg-type]
-                            file="<registry>",
-                            line=1,
-                            evidence=sig["evidence"],
-                            explanation=sig["explanation"],
-                        )
-                    )
+                pending_signals = list(fetched.registry_signals)
                 if fetched.yanked_reason:
                     extra_findings.append(
                         Finding(
@@ -224,6 +205,28 @@ async def run_audit_flow(
             evaluation = await evaluate_directories(
                 dir_a, dir_b, provenance_regression=provenance_regression
             )
+            has_code_risk = any(
+                f.type in ("install_script", "new_url", "new_dependency", "obfuscated_payload", "env_read")
+                for f in evaluation.findings
+            )
+            for sig in pending_signals:
+                sev = sig["severity"]
+                if sig["type"] == "maintainer_change" and sig.get("new_publisher") == "true" and (
+                    has_code_risk or provenance_regression
+                ):
+                    sev = "high"
+                elif sig["type"] == "release_gap" and (has_code_risk or provenance_regression):
+                    sev = "medium"
+                extra_findings.append(
+                    Finding(
+                        type=sig["type"],
+                        severity=sev,  # type: ignore[arg-type]
+                        file="<registry>",
+                        line=1,
+                        evidence=sig["evidence"],
+                        explanation=sig["explanation"],
+                    )
+                )
     except WithdrawnVersionError as exc:
         finding = Finding(
             type=exc.finding_type,

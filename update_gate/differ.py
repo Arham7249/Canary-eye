@@ -448,9 +448,12 @@ def format_deterministic_explanation(
 def compute_deterministic_verdict(
     findings: list[Finding], provenance_regression: bool = False
 ) -> Verdict:
-    """Compute minimum deterministic verdict from findings."""
-    if any(f.severity == "critical" for f in findings):
+    """Policy rule: BLOCK on >=1 critical or >=2 high findings; REVIEW on 1 high, >=1 medium, or provenance_regression; ALLOW otherwise (low/informational findings do not alter verdict)."""
+    critical_count = sum(1 for f in findings if f.severity == "critical")
+    high_count = sum(1 for f in findings if f.severity == "high")
+    medium_count = sum(1 for f in findings if f.severity == "medium")
+    if critical_count >= 1 or high_count >= 2:
         return "BLOCK"
-    if provenance_regression or any(f.severity in ("high", "medium") for f in findings):
+    if provenance_regression or high_count >= 1 or medium_count >= 1:
         return "REVIEW"
     return "ALLOW"
