@@ -118,9 +118,11 @@ def _is_blocked_hostname_label(hostname: str) -> bool:
         return True
     if norm in _BLOCKED_METADATA_HOSTS:
         return True
-    if norm in ("localhost", "localhost.localdomain"):
+    if norm in ("localhost", "localhost.localdomain", "localtest.me"):
         return True
-    return norm.endswith((".localhost", ".local", ".internal"))
+    if norm.endswith((".localhost", ".local", ".internal", ".localtest.me", ".nip.io", ".sslip.io")):
+        return True
+    return len(norm) > 253
 
 
 def is_blocked_private_ip(host: str) -> bool:
@@ -180,7 +182,9 @@ def validate_declared_hosts(hosts: list[str]) -> list[str]:
     for raw in hosts:
         host = raw.strip()
         if not host:
-            continue
+            raise ValueError(f"Unsafe or malformed empty host in declared_hosts: {raw!r}")
+        if len(host) > 253:
+            raise ValueError(f"Unsafe or overlong host in declared_hosts: {host!r}")
         if any(sep in host for sep in ("://", "/", "?", "#", "@")) or any(ch.isspace() for ch in host):
             raise ValueError(f"Unsafe or malformed host in declared_hosts: {host!r}")
         # Reject ports smuggled into declared_hosts (allow bare bracketed IPv6 only if valid literal, which will be checked below)

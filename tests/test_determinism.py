@@ -120,3 +120,24 @@ def test_advisory_summary_excluded_from_receipt_signature() -> None:
     assert verify_receipt_signature(signed) is True
     signed["advisory_summary"] = "Different LLM advisory text B"
     assert verify_receipt_signature(signed) is True
+
+
+@pytest.mark.asyncio
+async def test_rejected_input_determinism_five_runs() -> None:
+    results = [
+        await audit_custom_server(
+            tool_id="det-rejected",
+            command=["python", "-m", "demo_suite.safe_weather"],
+            declared_hosts=["169.254.169.254"],
+        )
+        for _ in range(5)
+    ]
+    first = results[0]
+    assert first["status"] == "REJECTED"
+    assert first["verdict"] == "BLOCK"
+    for res in results[1:]:
+        assert res["status"] == first["status"]
+        assert res["verdict"] == first["verdict"]
+        assert res["findings"] == first["findings"]
+        assert res["explanation"] == first["explanation"]
+        assert res["confidence"] == first["confidence"]

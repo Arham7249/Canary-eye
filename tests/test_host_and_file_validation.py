@@ -49,7 +49,13 @@ from polygraph_mcp.proxy import (
         "https://api.example.com",
         "api.example.com:8443",
         "user@api.example.com",
+        "user@127.0.0.1",
         "api.example.com/path",
+        "127.0.0.1.nip.io",
+        "localtest.me",
+        "",
+        "   ",
+        "a" * 260 + ".example.com",
     ],
 )
 def test_validate_declared_hosts_rejects_hard_ssrf_variants(bad_host: str) -> None:
@@ -96,6 +102,18 @@ async def test_resolve_and_validate_host_pins_public_ip_and_blocks_rebind() -> N
         blocked2, pinned2 = await resolve_and_validate_host("example.com", block_loopback=True)
         assert blocked2 is True
         assert pinned2 is None
+
+        class _MixedLoop:
+            async def getaddrinfo(self, *_args, **_kwargs):
+                return [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+                ]
+
+        asyncio.get_running_loop = lambda: _MixedLoop()
+        blocked3, pinned3 = await resolve_and_validate_host("rebind-multi.example", block_loopback=True)
+        assert blocked3 is True
+        assert pinned3 is None
     finally:
         asyncio.get_running_loop = real_get_loop
 
