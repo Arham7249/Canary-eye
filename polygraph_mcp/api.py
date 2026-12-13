@@ -31,7 +31,7 @@ from polygraph_mcp.security import (
 )
 
 load_dotenv_if_present()
-from polygraph_mcp.server import mcp, run_audit_pipeline
+from polygraph_mcp.server import get_runtime_capabilities, mcp, run_audit_pipeline
 from polygraph_mcp.verdict import (
     approve_once,
     deny_and_block,
@@ -363,8 +363,8 @@ def _stream_audit_events(
 
 
 @app.get("/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
+async def health() -> dict[str, Any]:
+    return {"status": "ok", "runtimes": get_runtime_capabilities()}
 
 
 @app.get("/api/tools")

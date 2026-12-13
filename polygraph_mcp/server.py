@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import shutil
+import sys
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -488,6 +490,18 @@ async def audit_package_update(
     return record.model_dump(exclude={"raw_diff"})
 
 
+def get_runtime_capabilities() -> dict[str, bool]:
+    """Check which target execution runtimes are available in the current environment."""
+    return {
+        "python": True,
+        "node": shutil.which("node") is not None,
+        "npm": shutil.which("npm") is not None,
+        "npx": shutil.which("npx") is not None,
+        "uv": shutil.which("uv") is not None,
+        "uvx": shutil.which("uvx") is not None,
+    }
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="canaryeye-mcp",
@@ -501,7 +515,18 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--host", default="127.0.0.1", help="HTTP host (streamable-http only)")
     parser.add_argument("--port", type=int, default=8000, help="HTTP port (streamable-http only)")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Print available sandbox runtimes as JSON and exit",
+    )
     args = parser.parse_args(argv)
+
+    if args.check:
+        import json as _json
+
+        print(_json.dumps({"status": "ok", "runtimes": get_runtime_capabilities()}))
+        return
 
     if args.transport == "streamable-http":
         mcp.settings.host = args.host
