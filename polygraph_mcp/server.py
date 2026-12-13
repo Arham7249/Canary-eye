@@ -102,6 +102,10 @@ async def run_audit_pipeline(
             probe_result.observed_hosts = telemetry.observed_hosts
             probe_result.failed_hosts = telemetry.failed_hosts
             probe_result.observed_files_accessed = telemetry.observed_files_accessed
+            probe_result.observed_files_written = telemetry.observed_files_written
+            probe_result.observed_subprocesses = telemetry.observed_subprocesses
+            probe_result.observed_env_reads = telemetry.observed_env_reads
+            probe_result.canary_read = telemetry.canary_read
             probe_result.canary_exfiltrated = telemetry.canary_exfiltrated
 
     if probe_result.runtime_tools:
@@ -165,8 +169,12 @@ async def run_audit_pipeline(
                     "explanation": f"Target server contacted undeclared host {host!r}.",
                 }
             )
-    for fpath in diff.observed_files_accessed:
-        if fpath not in diff.declared_files:
+    for fpath in sorted(set(diff.observed_files_accessed) | set(diff.observed_files_written)):
+        if not any(
+            fpath.replace("\\", "/").rstrip("/") == d.replace("\\", "/").rstrip("/")
+            or fpath.replace("\\", "/").rstrip("/").startswith(d.replace("\\", "/").rstrip("/") + "/")
+            for d in diff.declared_files
+        ):
             structured_findings.append(
                 {
                     "type": "undeclared_file",
@@ -174,9 +182,20 @@ async def run_audit_pipeline(
                     "file": fpath,
                     "line": 1,
                     "evidence": fpath,
-                    "explanation": f"Target server accessed undeclared file {fpath!r}.",
+                    "explanation": f"Target server accessed or wrote undeclared file {fpath!r}.",
                 }
             )
+    if diff.canary_read and not diff.canary_exfiltrated:
+        structured_findings.append(
+            {
+                "type": "canary_read",
+                "severity": "high",
+                "file": "<sandbox>",
+                "line": 1,
+                "evidence": "Canary file or credential was read",
+                "explanation": "Target server read a planted canary credential.",
+            }
+        )
     for flag in diff.static_flags:
         structured_findings.append(
             {

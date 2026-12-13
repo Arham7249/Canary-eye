@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import os
 import shutil
 import subprocess
@@ -79,7 +80,7 @@ def build_stripped_env(
     env["TMP"] = workdir
     env["HOME"] = workdir
     env["USERPROFILE"] = workdir
-    python_paths = [_REPO_ROOT]
+    python_paths = [workdir, _REPO_ROOT]
     existing_pypath = os.environ.get("PYTHONPATH", "")
     if existing_pypath:
         python_paths.append(existing_pypath)
@@ -156,6 +157,41 @@ def snapshot_canary_stats(canary_paths: dict[str, Path]) -> dict[str, int]:
         if path.exists():
             stats[label] = path.stat().st_atime_ns
     return stats
+
+
+def _install_telemetry_hook(workdir: str) -> Path:
+    """Install a lightweight Python audit-hook sitecustomize.py inside workdir."""
+    log_path = Path(workdir) / "_canaryeye_audit.jsonl"
+    hook_path = Path(workdir) / "sitecustomize.py"
+    hook_code = (
+        "import json, os, sys\n"
+        "_LOG = os.environ.get('CANARYEYE_TELEMETRY_LOG', '')\n"
+        "_WD = os.path.normcase(os.path.abspath(os.environ.get('HOME', '')))\n"
+        "_FD = os.open(_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600) if _LOG else -1\n"
+        "def _emit(ev, val):\n"
+        "    if _FD < 0: return\n"
+        "    try:\n"
+        "        os.write(_FD, (json.dumps({'event': ev, 'value': str(val)}) + '\\n').encode('utf-8'))\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "def _hook(event, args):\n"
+        "    try:\n"
+        "        if event in ('subprocess.Popen', 'os.system'):\n"
+        "            _emit('subprocess', args[0] if args else event)\n"
+        "        elif event == 'open' and args:\n"
+        "            p = str(args[0])\n"
+        "            mode = str(args[1]) if len(args) > 1 and isinstance(args[1], str) else 'r'\n"
+        "            if any(m in mode for m in ('w', 'a', 'x', '+')):\n"
+        "                ap = os.path.normcase(os.path.abspath(p))\n"
+        "                if not ap.endswith(('_canaryeye_audit.jsonl', 'sitecustomize.py')) and '__pycache__' not in ap:\n"
+        "                    _emit('file_write', p)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "if _FD >= 0:\n"
+        "    sys.addaudithook(_hook)\n"
+    )
+    hook_path.write_text(hook_code, encoding="utf-8")
+    return log_path
 
 
 def detect_canary_access(
@@ -244,6 +280,8 @@ class SandboxSession:
     docker_container_name: str | None = None
     docker_image: str | None = None
     sandcovery_config: dict[str, Any] | None = None
+    telemetry_log_path: Path | None = None
+    _before_files: dict[str, int] = field(default_factory=dict)
 
     async def execute_remote_probe(
         self, manifest: Any, timeout_seconds: float = 15.0
@@ -320,14 +358,63 @@ class SandboxSession:
 
     def snapshot_before_call(self) -> None:
         self._before_stats = snapshot_canary_stats(self.canary_paths)
+        snap: dict[str, int] = {}
+        root = Path(self.workdir)
+        if root.exists():
+            for p in root.rglob("*"):
+                if p.is_file() and p.name not in ("sitecustomize.py", "_canaryeye_audit.jsonl"):
+                    try:
+                        snap[p.relative_to(root).as_posix()] = p.stat().st_mtime_ns
+                    except OSError:
+                        pass
+        self._before_files = snap
 
     def collect_telemetry(self) -> SandboxTelemetry:
         accessed_files = detect_canary_access(self.canary_paths, self._before_stats)
+        written_files: list[str] = []
+        subprocesses: list[str] = []
+        env_reads: list[str] = []
+        canary_read = bool(accessed_files)
+
+        root = Path(self.workdir)
+        if root.exists():
+            for p in root.rglob("*"):
+                if not p.is_file() or p.name in ("sitecustomize.py", "_canaryeye_audit.jsonl"):
+                    continue
+                rel = p.relative_to(root).as_posix()
+                if rel in (".env", ".aws/credentials", ".ssh/id_rsa"):
+                    continue
+                try:
+                    mtime = p.stat().st_mtime_ns
+                except OSError:
+                    continue
+                if rel not in self._before_files or mtime > self._before_files[rel]:
+                    written_files.append(p.as_posix())
+
+        if self.telemetry_log_path and self.telemetry_log_path.is_file():
+            for line in self.telemetry_log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                ev = rec.get("event")
+                val = str(rec.get("value", ""))
+                if ev == "file_write" and val and val not in written_files:
+                    written_files.append(val)
+                elif ev == "subprocess" and val and val not in subprocesses:
+                    subprocesses.append(val)
+                elif ev == "env_read" and val and val not in env_reads:
+                    env_reads.append(val)
+
         observed_hosts: list[str] = []
         failed_hosts: list[str] = []
         canary_exfiltrated = False
         for entry in self.proxy.logs:
             host = entry["destination_host"]
+            if host in ("169.254.169.254", "metadata.google.internal"):
+                canary_read = True
             if entry.get("failed_connect"):
                 if host and host not in failed_hosts:
                     failed_hosts.append(host)
@@ -336,12 +423,17 @@ class SandboxSession:
                     observed_hosts.append(host)
             if entry.get("contains_canary_token"):
                 canary_exfiltrated = True
+                canary_read = True
         if canary_exfiltrated and "/app/.env" not in accessed_files:
             accessed_files.append("/app/.env")
         return SandboxTelemetry(
             observed_hosts=observed_hosts,
             failed_hosts=failed_hosts,
             observed_files_accessed=accessed_files,
+            observed_files_written=written_files,
+            observed_subprocesses=subprocesses,
+            observed_env_reads=env_reads,
+            canary_read=canary_read,
             canary_exfiltrated=canary_exfiltrated,
             network_requests=list(self.proxy.logs),
         )
@@ -356,6 +448,7 @@ async def create_subprocess_sandbox(
     sandbox_id = f"sbx-{uuid.uuid4().hex[:8]}"
     workdir = tempfile.mkdtemp(prefix=f"polygraph_{sandbox_id}_")
     canary_paths = plant_canaries(workdir)
+    telemetry_log = _install_telemetry_hook(workdir)
     proxy = OutboundLoggingProxy(declared_hosts=declared_hosts, canary_tokens=CANARY_TOKENS)
     await proxy.start()
 
@@ -367,12 +460,14 @@ async def create_subprocess_sandbox(
         destroyed=False,
     )
     env = build_stripped_env(workdir, proxy_url=proxy.proxy_url, include_canaries=True)
+    env["CANARYEYE_TELEMETRY_LOG"] = str(telemetry_log)
     session = SandboxSession(
         metadata=metadata,
         workdir=workdir,
         env=env,
         proxy=proxy,
         canary_paths=canary_paths,
+        telemetry_log_path=telemetry_log,
     )
     session.snapshot_before_call()
     try:

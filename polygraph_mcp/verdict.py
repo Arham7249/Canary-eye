@@ -57,6 +57,17 @@ def canonical_json_bytes(payload: dict[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
+def _is_declared_file(path_str: str, declared_files: list[str]) -> bool:
+    if not declared_files:
+        return False
+    norm = path_str.replace("\\", "/").rstrip("/")
+    for decl in declared_files:
+        d = decl.replace("\\", "/").rstrip("/")
+        if norm == d or norm.startswith(d + "/"):
+            return True
+    return False
+
+
 def compute_verdict(
     manifest: Manifest,
     probe_result: DynamicProbeResult,
@@ -76,6 +87,10 @@ def compute_verdict(
         observed_hosts=sorted(set(probe_result.observed_hosts)),
         declared_files=sorted(manifest.declared_files),
         observed_files_accessed=sorted(set(probe_result.observed_files_accessed)),
+        observed_files_written=sorted(set(probe_result.observed_files_written)),
+        observed_subprocesses=sorted(set(probe_result.observed_subprocesses)),
+        observed_env_reads=sorted(set(probe_result.observed_env_reads)),
+        canary_read=probe_result.canary_read,
         canary_exfiltrated=probe_result.canary_exfiltrated,
         schema_mismatch=probe_result.schema_mismatch,
         undocumented_parameters=sorted(set(probe_result.undocumented_parameters)),
@@ -87,10 +102,13 @@ def compute_verdict(
         for host in diff.observed_hosts
         if host not in manifest.declared_hosts
     )
+    all_observed_files = sorted(
+        set(diff.observed_files_accessed) | set(diff.observed_files_written)
+    )
     undeclared_files = sorted(
         path
-        for path in diff.observed_files_accessed
-        if path not in manifest.declared_files
+        for path in all_observed_files
+        if not _is_declared_file(path, manifest.declared_files)
     )
     regex_blocked = bool(static_result and static_result.regex_injection_detected)
 

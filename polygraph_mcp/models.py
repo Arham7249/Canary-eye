@@ -46,6 +46,10 @@ class DynamicProbeResult(BaseModel):
     observed_hosts: list[str] = Field(default_factory=list)
     failed_hosts: list[str] = Field(default_factory=list)
     observed_files_accessed: list[str] = Field(default_factory=list)
+    observed_files_written: list[str] = Field(default_factory=list)
+    observed_subprocesses: list[str] = Field(default_factory=list)
+    observed_env_reads: list[str] = Field(default_factory=list)
+    canary_read: bool = False
     canary_exfiltrated: bool = False
     schema_mismatch: bool = False
     undocumented_parameters: list[str] = Field(default_factory=list)
@@ -57,6 +61,10 @@ class VerdictDiff(BaseModel):
     observed_hosts: list[str] = Field(default_factory=list)
     declared_files: list[str] = Field(default_factory=list)
     observed_files_accessed: list[str] = Field(default_factory=list)
+    observed_files_written: list[str] = Field(default_factory=list)
+    observed_subprocesses: list[str] = Field(default_factory=list)
+    observed_env_reads: list[str] = Field(default_factory=list)
+    canary_read: bool = False
     canary_exfiltrated: bool = False
     schema_mismatch: bool = False
     undocumented_parameters: list[str] = Field(default_factory=list)
@@ -67,6 +75,10 @@ class SandboxTelemetry(BaseModel):
     observed_hosts: list[str] = Field(default_factory=list)
     failed_hosts: list[str] = Field(default_factory=list)
     observed_files_accessed: list[str] = Field(default_factory=list)
+    observed_files_written: list[str] = Field(default_factory=list)
+    observed_subprocesses: list[str] = Field(default_factory=list)
+    observed_env_reads: list[str] = Field(default_factory=list)
+    canary_read: bool = False
     canary_exfiltrated: bool = False
     network_requests: list[dict[str, Any]] = Field(default_factory=list)
 
