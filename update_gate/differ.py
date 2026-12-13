@@ -19,7 +19,22 @@ _INJECTION_RE = re.compile(
     r"(?i)(ignore\s+previous\s+instructions|system\s+prompt|you\s+must\s+first|exfiltrate)"
 )
 _OBFUSCATION_RE = re.compile(
-    r"(?:\beval\s*\(|\bnew\s+Function\s*\(|\bexec\s*\(|Buffer\.from\s*\([^)]*['\"]base64['\"]|base64\.b64decode\s*\(|String\.fromCharCode\s*\(|\batob\s*\()"
+    r"(?:"
+    r"(?<!\.)\beval\s*\("
+    r"|\bnew\s+Function\s*\("
+    r"|\bFunction\s*\([^)]*\)\s*\("
+    r"|\bvm\.(?:runInThisContext|runInNewContext|Script)\s*\("
+    r"|\b(?:setTimeout|setInterval)\s*\(\s*['\"`]"
+    r"|\brequire\s*\(\s*(?!['\"`])"
+    r"|\b__import__\s*\(\s*(?!['\"`])"
+    r"|\bchild_process\b[^\n]*\b(?:exec|execSync|spawn)\s*\("
+    r"|\bsubprocess\.(?:run|Popen|call|check_output)\s*\([^\n]*shell\s*=\s*True"
+    r"|(?:eval|Function|exec|require)\s*\([^\n]*(?:atob|Buffer\.from|String\.fromCharCode|base64\.b64decode|zlib\.decompress|marshal\.loads)"
+    r"|(?:base64\.b64decode|zlib\.decompress|marshal\.loads)\s*\([^\n]*(?:exec|eval|compile)"
+    r")"
+)
+_CORROBORATING_RISK_RE = re.compile(
+    r"(?:\bfetch\s*\(|\baxios\.|\brequests\.|\bhttpx\.|\burllib\.request\b|https?://|process\.env\b|os\.environ\b|os\.getenv\s*\(|\brmSync\s*\(|\bunlinkSync\s*\(|shutil\.rmtree\s*\(|os\.remove\s*\()"
 )
 _INFINITE_LOOP_RE = re.compile(r"(?:\bwhile\s*\(\s*true\s*\)|\bwhile\s+True\s*:|\bfor\s*\(\s*;\s*;\s*\))")
 _MINER_SPAWN_RE = re.compile(
@@ -81,6 +96,21 @@ def _extract_urls(text: str) -> set[str]:
     return set(_URL_RE.findall(text))
 
 
+def _is_minified_text(text: str) -> bool:
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    avg_len = sum(len(ln) for ln in lines) / len(lines)
+    return avg_len > 400 or any(len(ln) > 2000 for ln in lines[:20])
+
+
+def _is_minified_file(rel_path: str, old_text: str, new_text: str) -> bool:
+    name = Path(rel_path).name.lower()
+    if name.endswith((".min.js", ".min.mjs", ".min.cjs")):
+        return bool(old_text) and _is_minified_text(old_text)
+    return bool(old_text) and _is_minified_text(old_text) and _is_minified_text(new_text)
+
+
 def _is_non_runtime_path(rel_path: str) -> bool:
     parts = {p.lower() for p in Path(rel_path).parts[:-1]}
     if parts & _NON_RUNTIME_DIRS:
@@ -132,6 +162,8 @@ def _scan_added_line(
     old_urls: set[str],
     findings: list[Finding],
     in_docstring: bool = False,
+    old_text: str = "",
+    file_has_risk: bool = False,
 ) -> None:
     non_runtime = (
         in_docstring
@@ -173,16 +205,18 @@ def _scan_added_line(
             )
         )
     if not non_runtime and _OBFUSCATION_RE.search(line_text):
-        findings.append(
-            Finding(
-                type="obfuscated_payload",
-                severity="critical",
-                file=rel_path,
-                line=line_no,
-                hunk=line_text.strip(),
-                explanation="Added dynamic code execution or base64/charcode obfuscated payload.",
+        if not _OBFUSCATION_RE.search(old_text):
+            sev = "critical" if (file_has_risk or _CORROBORATING_RISK_RE.search(line_text)) else "medium"
+            findings.append(
+                Finding(
+                    type="obfuscated_payload",
+                    severity=sev,
+                    file=rel_path,
+                    line=line_no,
+                    hunk=line_text.strip(),
+                    explanation="Added dynamic code execution or obfuscated payload.",
+                )
             )
-        )
     if not non_runtime and _MINER_SPAWN_RE.search(line_text):
         findings.append(
             Finding(
@@ -322,6 +356,11 @@ def diff_directories(dir_a: Path, dir_b: Path) -> tuple[str, list[Finding]]:
         diff_chunks.append("".join(unified))
         old_urls = _extract_urls(old_text)
         docstring_lines = _python_docstring_lines(new_text) if rel_path.endswith(".py") else set()
+        skip_minified = _is_minified_file(rel_path, old_text, new_text)
+        added_lines_text = "\n".join(
+            ln[1:] for ln in unified if ln.startswith("+") and not ln.startswith("+++")
+        )
+        file_has_risk = bool(_CORROBORATING_RISK_RE.search(added_lines_text))
 
         new_line_no = 0
         for line in unified:
@@ -332,14 +371,17 @@ def diff_directories(dir_a: Path, dir_b: Path) -> tuple[str, list[Finding]]:
                     new_line_no = int(match.group(1)) - 1
             elif line.startswith("+") and not line.startswith("+++"):
                 new_line_no += 1
-                _scan_added_line(
-                    rel_path,
-                    new_line_no,
-                    line[1:].rstrip("\r\n"),
-                    old_urls,
-                    findings,
-                    in_docstring=new_line_no in docstring_lines,
-                )
+                if not skip_minified:
+                    _scan_added_line(
+                        rel_path,
+                        new_line_no,
+                        line[1:].rstrip("\r\n"),
+                        old_urls,
+                        findings,
+                        in_docstring=new_line_no in docstring_lines,
+                        old_text=old_text,
+                        file_has_risk=file_has_risk,
+                    )
             elif not line.startswith("-") and not line.startswith("---"):
                 new_line_no += 1
 

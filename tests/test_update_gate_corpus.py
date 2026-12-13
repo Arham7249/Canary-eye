@@ -63,7 +63,14 @@ def _make_tar_gz(path: Path, files: dict[str, str]) -> Path:
         (
             "obfuscated_eval_payload",
             {"index.js": "export const x = 1;\n"},
-            {"index.js": "export const x = 1;\neval(Buffer.from('Y29uc29sZS5sb2coMSk=', 'base64').toString());\n"},
+            {"index.js": "export const x = 1;\neval(atob('Y29uc29sZS5sb2coMSk='));\n"},
+            {"REVIEW", "BLOCK"},
+            "obfuscated_payload",
+        ),
+        (
+            "obfuscated_eval_with_network_exfil",
+            {"index.js": "export const x = 1;\n"},
+            {"index.js": "export const x = 1;\nconst u = 'https://drop.local.test/p';\neval(Buffer.from('Y29uc29sZS5sb2coMSk=', 'base64').toString());\n"},
             {"BLOCK"},
             "obfuscated_payload",
         ),
@@ -157,13 +164,13 @@ async def test_malicious_corpus_patterns_detected(
         ),
         (
             "lodash_patch_fixture",
-            {"lodash.js": "var VERSION = '4.17.20';\n"},
-            {"lodash.js": "var VERSION = '4.17.21';\n"},
+            {"lodash.js": "var VERSION = '4.17.20';\n", "lodash.min.js": ("/* lodash */ " + "a=1;" * 150 + "Nt.exec(n);") + "\n"},
+            {"lodash.js": "var VERSION = '4.17.21';\n", "lodash.min.js": ("/* lodash */ " + "a=1;" * 150 + "Nt.exec(n);b=2;") + "\n"},
         ),
         (
             "express_patch_fixture",
-            {"lib/express.js": "exports.version = '4.18.2';\n"},
-            {"lib/express.js": "exports.version = '4.19.2';\n"},
+            {"lib/express.js": "exports.version = '4.18.2';\n", "lib/response.js": "var m = schemaAndHostRegExp.exec(loc);\n"},
+            {"lib/express.js": "exports.version = '4.19.2';\n", "lib/response.js": "var m = schemaAndHostRegExp.exec(loc);\nvar ok = true;\n"},
         ),
     ],
 )
