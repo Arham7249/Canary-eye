@@ -10,7 +10,12 @@ from typing import Any
 
 import httpx
 
-from update_gate.differ import compute_deterministic_verdict, diff_directories
+from update_gate.differ import (
+    compute_deterministic_verdict,
+    diff_directories,
+    format_deterministic_explanation,
+    sort_findings,
+)
 from update_gate.fetcher import (
     WithdrawnVersionError,
     _safe_extract_tar,
@@ -262,7 +267,7 @@ async def run_audit_flow(
             safe_to_use=False,
         )
 
-    all_findings = evaluation.findings + extra_findings
+    all_findings = sort_findings(evaluation.findings + extra_findings)
     coverage = "static_only" if evaluation.payload_diff.get("sandbox_skipped") else "static_and_sandbox"
     if coverage == "static_only" and _has_unverified_risk_in_static_diff(all_findings, evaluation.raw_diff):
         if not any(f.type == "static_only_unverified" for f in all_findings):
@@ -276,12 +281,17 @@ async def run_audit_flow(
                     explanation="Runtime sandbox was skipped; package with install/native/network code cannot be ALLOWed without dynamic verification.",
                 )
             )
+            all_findings = sort_findings(all_findings)
     det_verdict = compute_deterministic_verdict(
         all_findings, provenance_regression=provenance_regression
     )
     final_verdict = evaluation.verdict
     if det_verdict == "BLOCK" or (det_verdict == "REVIEW" and final_verdict == "ALLOW"):
         final_verdict = det_verdict
+    deterministic_explanation = format_deterministic_explanation(
+        final_verdict, all_findings, coverage=coverage
+    )
+    advisory = evaluation.explanation if evaluation.explanation and not evaluation.explanation.startswith(f"{det_verdict}: deterministic") else None
 
     return AuditRecord(
         id=f"ug_{uuid.uuid4().hex[:10]}",
@@ -296,7 +306,8 @@ async def run_audit_flow(
         coverage=coverage,
         findings=all_findings,
         raw_diff=evaluation.raw_diff,
-        explanation=evaluation.explanation,
+        explanation=deterministic_explanation,
+        advisory_summary=advisory,
         provenance_regression=provenance_regression,
         payload_diff=evaluation.payload_diff,
         safe_to_use=final_verdict == "ALLOW",

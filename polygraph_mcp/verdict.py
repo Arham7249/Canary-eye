@@ -72,26 +72,26 @@ def compute_verdict(
         static_flags.extend(static_result.suspicious_phrases)
 
     diff = VerdictDiff(
-        declared_hosts=list(manifest.declared_hosts),
-        observed_hosts=list(probe_result.observed_hosts),
-        declared_files=list(manifest.declared_files),
-        observed_files_accessed=list(probe_result.observed_files_accessed),
+        declared_hosts=sorted(manifest.declared_hosts),
+        observed_hosts=sorted(set(probe_result.observed_hosts)),
+        declared_files=sorted(manifest.declared_files),
+        observed_files_accessed=sorted(set(probe_result.observed_files_accessed)),
         canary_exfiltrated=probe_result.canary_exfiltrated,
         schema_mismatch=probe_result.schema_mismatch,
-        undocumented_parameters=list(probe_result.undocumented_parameters),
-        static_flags=static_flags,
+        undocumented_parameters=sorted(set(probe_result.undocumented_parameters)),
+        static_flags=sorted(set(static_flags)),
     )
 
-    undeclared_hosts = [
+    undeclared_hosts = sorted(
         host
-        for host in probe_result.observed_hosts
+        for host in diff.observed_hosts
         if host not in manifest.declared_hosts
-    ]
-    undeclared_files = [
+    )
+    undeclared_files = sorted(
         path
-        for path in probe_result.observed_files_accessed
+        for path in diff.observed_files_accessed
         if path not in manifest.declared_files
-    ]
+    )
     regex_blocked = bool(static_result and static_result.regex_injection_detected)
 
     if (
@@ -215,7 +215,7 @@ def sign_receipt(receipt_body: Receipt | dict[str, Any]) -> dict[str, Any]:
         if isinstance(receipt_body, Receipt)
         else receipt_body
     )
-    unsigned = {k: v for k, v in raw.items() if k != "signature"}
+    unsigned = {k: v for k, v in raw.items() if k not in ("signature", "advisory_summary")}
     payload_bytes = canonical_json_bytes(unsigned)
     payload_hash = hashlib.sha256(payload_bytes).hexdigest()
 
@@ -264,7 +264,7 @@ def verify_receipt_signature(
         expected_hash = sig_block["payload_hash_sha256"]
         sig_hex = sig_block["sig_hex"]
 
-        unsigned = {k: v for k, v in receipt.items() if k != "signature"}
+        unsigned = {k: v for k, v in receipt.items() if k not in ("signature", "advisory_summary")}
         payload_bytes = canonical_json_bytes(unsigned)
         actual_hash = hashlib.sha256(payload_bytes).hexdigest()
         if actual_hash != expected_hash:

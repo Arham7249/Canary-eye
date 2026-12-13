@@ -362,6 +362,47 @@ def diff_directories(dir_a: Path, dir_b: Path) -> tuple[str, list[Finding]]:
     return "\n".join(diff_chunks), findings
 
 
+_SEVERITY_RANK: dict[str, int] = {
+    "critical": 4,
+    "high": 3,
+    "medium": 2,
+    "low": 1,
+}
+
+
+def sort_findings(findings: list[Finding]) -> list[Finding]:
+    """Sort findings deterministically by (severity desc, type, file, line, evidence)."""
+    return sorted(
+        findings,
+        key=lambda f: (
+            -_SEVERITY_RANK.get(f.severity, 0),
+            f.type,
+            f.file,
+            f.line,
+            f.evidence or f.hunk,
+        ),
+    )
+
+
+def format_deterministic_explanation(
+    verdict: Verdict,
+    findings: list[Finding],
+    coverage: str = "static_and_sandbox",
+) -> str:
+    """Build a deterministic explanation from sorted findings using a fixed template."""
+    ordered = sort_findings(findings)
+    if not ordered:
+        return f"{verdict}: 0 findings detected (coverage={coverage})."
+    summary_parts = [f"{f.severity}:{f.type}@{f.file}:{f.line}" for f in ordered[:5]]
+    extra = f" (+{len(ordered) - 5} more)" if len(ordered) > 5 else ""
+    return (
+        f"{verdict}: {len(ordered)} finding(s) detected (coverage={coverage}) — "
+        + ", ".join(summary_parts)
+        + extra
+        + "."
+    )
+
+
 def compute_deterministic_verdict(
     findings: list[Finding], provenance_regression: bool = False
 ) -> Verdict:

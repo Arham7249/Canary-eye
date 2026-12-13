@@ -200,6 +200,17 @@ async def run_audit_pipeline(
             }
         )
 
+    sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+    structured_findings.sort(
+        key=lambda f: (
+            -sev_rank.get(str(f.get("severity", "")), 0),
+            str(f.get("type", "")),
+            str(f.get("file", "")),
+            int(f.get("line", 0)),
+            str(f.get("evidence", "")),
+        )
+    )
+
     receipt_body: dict[str, Any] = {
         "receipt_version": "1.0",
         "id": audit_id,
