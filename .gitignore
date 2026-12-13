@@ -9,3 +9,5 @@ node_modules/
 dist/
 build/
 scripts/live_smoke/results*.json
+.vercel
+.env*

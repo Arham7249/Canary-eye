@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -42,9 +43,15 @@ def evaluate_directories_sync(
         and (dir_a / "index.js").is_file()
         and (dir_b / "index.js").is_file()
     ):
-        logs_a = run_node_with_hook(dir_a / "index.js", dir_a)
-        logs_b = run_node_with_hook(dir_b / "index.js", dir_b)
-        payload_diff, runtime_findings = compare_outbound_payloads(logs_a, logs_b)
+        if shutil.which("node") is not None:
+            logs_a = run_node_with_hook(dir_a / "index.js", dir_a)
+            logs_b = run_node_with_hook(dir_b / "index.js", dir_b)
+            payload_diff, runtime_findings = compare_outbound_payloads(logs_a, logs_b)
+        else:
+            payload_diff = {
+                "sandbox_skipped": True,
+                "reason": "node runtime unavailable; static diff only",
+            }
 
     findings = static_findings + runtime_findings
     det_verdict = compute_deterministic_verdict(
@@ -114,7 +121,7 @@ async def run_audit_flow(
                 req.package, req.from_version, req.to_version, Path(tmp_dir)
             )
             dir_a, dir_b = fetched.dir_a, fetched.dir_b
-            provenance_regression = fetched.provenance_regression
+            provenance_regression = fetched.provenance_regression or bool(fetched.yanked_reason)
         else:
             raise LookupError(f"Package versions not found: {key}")
 

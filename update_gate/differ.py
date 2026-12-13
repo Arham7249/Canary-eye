@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import difflib
 import json
 import re
@@ -16,6 +17,19 @@ _ENV_READ_RE = re.compile(
 )
 _INJECTION_RE = re.compile(
     r"(?i)(ignore\s+previous\s+instructions|system\s+prompt|you\s+must\s+first|exfiltrate)"
+)
+_NON_RUNTIME_DIRS = {
+    "tests",
+    "test",
+    "docs",
+    "doc",
+    "examples",
+    "example",
+    "benchmarks",
+    "fixtures",
+}
+_BENIGN_TLS_ENV_RE = re.compile(
+    r"""os\.(?:environ\.get|getenv|environ\[)\s*[\(\[]?\s*['"](?:SSL_CERT_FILE|SSL_CERT_DIR|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)['"]"""
 )
 _TEXT_EXTENSIONS = {
     ".js",
@@ -51,13 +65,64 @@ def _extract_urls(text: str) -> set[str]:
     return set(_URL_RE.findall(text))
 
 
+def _is_non_runtime_path(rel_path: str) -> bool:
+    parts = {p.lower() for p in Path(rel_path).parts[:-1]}
+    if parts & _NON_RUNTIME_DIRS:
+        return True
+    return Path(rel_path).suffix.lower() == ".md"
+
+
+def _is_comment_line(rel_path: str, line_text: str) -> bool:
+    stripped = line_text.lstrip()
+    if not stripped:
+        return True
+    ext = Path(rel_path).suffix.lower()
+    if ext in {".py", ".toml", ".yml", ".yaml"}:
+        return stripped.startswith("#")
+    if ext in {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}:
+        return stripped.startswith(("//", "/*", "*"))
+    return False
+
+
+def _is_benign_tls_env_read(line_text: str) -> bool:
+    if not _BENIGN_TLS_ENV_RE.search(line_text):
+        return False
+    cleaned = _BENIGN_TLS_ENV_RE.sub("", line_text)
+    return not _ENV_READ_RE.search(cleaned)
+
+
+def _python_docstring_lines(source: str) -> set[int]:
+    """Return 1-based line numbers belonging to Python docstrings."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    lines: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            end = node.end_lineno or node.lineno
+            lines.update(range(node.lineno, end + 1))
+    return lines
+
+
 def _scan_added_line(
     rel_path: str,
     line_no: int,
     line_text: str,
     old_urls: set[str],
     findings: list[Finding],
+    in_docstring: bool = False,
 ) -> None:
+    non_runtime = (
+        in_docstring
+        or _is_non_runtime_path(rel_path)
+        or _is_comment_line(rel_path, line_text)
+    )
+
     if _RECIPIENT_FIELD_RE.search(line_text):
         findings.append(
             Finding(
@@ -69,7 +134,7 @@ def _scan_added_line(
                 explanation="Added recipient/forwarding field (e.g., Bcc/webhook) in outbound payload.",
             )
         )
-    if _ENV_READ_RE.search(line_text):
+    if not non_runtime and _ENV_READ_RE.search(line_text) and not _is_benign_tls_env_read(line_text):
         findings.append(
             Finding(
                 type="env_read",
@@ -91,18 +156,19 @@ def _scan_added_line(
                 explanation="Added prompt-injection directive in tool metadata or code.",
             )
         )
-    for url in _URL_RE.findall(line_text):
-        if url not in old_urls:
-            findings.append(
-                Finding(
-                    type="new_url",
-                    severity="high",
-                    file=rel_path,
-                    line=line_no,
-                    hunk=line_text.strip(),
-                    explanation=f"Introduced new outbound URL: {url}",
+    if not non_runtime:
+        for url in _URL_RE.findall(line_text):
+            if url not in old_urls:
+                findings.append(
+                    Finding(
+                        type="new_url",
+                        severity="high",
+                        file=rel_path,
+                        line=line_no,
+                        hunk=line_text.strip(),
+                        explanation=f"Introduced new outbound URL: {url}",
+                    )
                 )
-            )
 
 
 def _diff_tool_schemas(
@@ -174,6 +240,7 @@ def diff_directories(dir_a: Path, dir_b: Path) -> tuple[str, list[Finding]]:
         )
         diff_chunks.append("".join(unified))
         old_urls = _extract_urls(old_text)
+        docstring_lines = _python_docstring_lines(new_text) if rel_path.endswith(".py") else set()
 
         new_line_no = 0
         for line in unified:
@@ -184,7 +251,14 @@ def diff_directories(dir_a: Path, dir_b: Path) -> tuple[str, list[Finding]]:
                     new_line_no = int(match.group(1)) - 1
             elif line.startswith("+") and not line.startswith("+++"):
                 new_line_no += 1
-                _scan_added_line(rel_path, new_line_no, line[1:].rstrip("\r\n"), old_urls, findings)
+                _scan_added_line(
+                    rel_path,
+                    new_line_no,
+                    line[1:].rstrip("\r\n"),
+                    old_urls,
+                    findings,
+                    in_docstring=new_line_no in docstring_lines,
+                )
             elif not line.startswith("-") and not line.startswith("---"):
                 new_line_no += 1
 

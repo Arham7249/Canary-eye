@@ -72,11 +72,21 @@ def build_stripped_env(
     for key in _ALLOWED_OS_ENV_KEYS:
         if key in os.environ:
             env[key] = os.environ[key]
+    exe_dir = str(Path(sys.executable).resolve().parent)
+    current_path = env.get("PATH", "")
+    env["PATH"] = f"{exe_dir}{os.pathsep}{current_path}" if current_path else exe_dir
     env["TEMP"] = workdir
     env["TMP"] = workdir
     env["HOME"] = workdir
     env["USERPROFILE"] = workdir
-    env["PYTHONPATH"] = _REPO_ROOT
+    python_paths = [_REPO_ROOT]
+    existing_pypath = os.environ.get("PYTHONPATH", "")
+    if existing_pypath:
+        python_paths.append(existing_pypath)
+    for path_entry in sys.path:
+        if path_entry and path_entry not in python_paths:
+            python_paths.append(path_entry)
+    env["PYTHONPATH"] = os.pathsep.join(python_paths)
     env["PYTHONNOUSERSITE"] = "1"
     if include_canaries:
         env.update(CANARY_ENV_VARS)
@@ -97,7 +107,15 @@ def resolve_command(command: list[str]) -> tuple[str, list[str]]:
     """Resolve the executable and arguments, binding 'python' to sys.executable."""
     if not command:
         raise ValueError("Manifest command must not be empty")
-    exe = sys.executable if command[0] in ("python", "python3") else command[0]
+    exe = command[0]
+    if exe in ("python", "python3"):
+        exe = sys.executable
+    elif exe in ("uv", "uvx") and shutil.which(exe) is None:
+        exe_dir = Path(sys.executable).resolve().parent
+        for candidate in (exe_dir / exe, exe_dir / f"{exe}.exe"):
+            if candidate.is_file():
+                exe = str(candidate)
+                break
     return exe, command[1:]
 
 

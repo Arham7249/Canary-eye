@@ -17,6 +17,7 @@ from starlette.routing import Route
 
 from polygraph_mcp.env import get_env_alias, load_dotenv_if_present
 from polygraph_mcp.models import Manifest
+from polygraph_mcp.probes import format_exception_group_causes
 from polygraph_mcp.proxy import validate_declared_hosts
 from polygraph_mcp.receipt_store import get_receipt_store
 from polygraph_mcp.sandbox_runner import _CANARY_DOTENV_CONTENT, resolve_command
@@ -108,7 +109,7 @@ def _configure_mcp_transport_security() -> None:
 
 
 class _McpASGIProxy:
-    """Forward /mcp requests to the active FastMCP StreamableHTTPSessionManager."""
+    """Forward /mcp (and /mcp/<token>) requests to the active FastMCP StreamableHTTPSessionManager."""
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         manager = getattr(app.state, "mcp_session_manager", None)
@@ -116,6 +117,8 @@ class _McpASGIProxy:
             raise RuntimeError(
                 "MCP Streamable HTTP session manager is not active; start ASGI lifespan."
             )
+        if scope.get("path", "").startswith("/mcp/"):
+            scope = {**scope, "path": "/mcp", "raw_path": b"/mcp"}
         await manager.handle_request(scope, receive, send)
 
 
@@ -148,9 +151,44 @@ app.add_middleware(
 )
 
 
+def _extract_bearer_or_api_key(request: Request) -> str:
+    auth = request.headers.get("authorization", "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return request.headers.get("x-api-key", "").strip()
+
+
+def _authorize_mcp_request(request: Request) -> JSONResponse | None:
+    path = request.url.path
+    if path != "/mcp" and not path.startswith("/mcp/"):
+        return None
+    expected = get_admin_api_key()
+    if not expected:
+        if is_production_env():
+            return JSONResponse(
+                {"detail": "Admin API key is not configured"},
+                status_code=503,
+            )
+        return None
+    header_token = _extract_bearer_or_api_key(request)
+    if path == "/mcp":
+        authorized = verify_bearer_token(header_token, expected)
+    else:
+        path_token = path[len("/mcp/") :].split("/", 1)[0]
+        authorized = verify_bearer_token(path_token, expected) or verify_bearer_token(
+            header_token, expected
+        )
+    if not authorized:
+        return JSONResponse(
+            {"detail": "Invalid or missing operator API key"},
+            status_code=401,
+        )
+    return None
+
+
 @app.middleware("http")
 async def _security_and_rate_limit_middleware(request: Request, call_next: Any):
-    if request.url.path in _RATE_LIMITED_PATHS:
+    if request.url.path in _RATE_LIMITED_PATHS or request.url.path.startswith("/mcp/"):
         limit = _rate_limit_rpm()
         allowed, retry_after = _RATE_LIMITER.check(_client_ip(request), limit)
         if not allowed:
@@ -159,6 +197,9 @@ async def _security_and_rate_limit_middleware(request: Request, call_next: Any):
                 status_code=429,
                 headers={"Retry-After": str(retry_after)},
             )
+    auth_error = _authorize_mcp_request(request)
+    if auth_error is not None:
+        return auth_error
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
@@ -167,6 +208,7 @@ async def _security_and_rate_limit_middleware(request: Request, call_next: Any):
 
 
 app.router.routes.append(Route("/mcp", endpoint=_McpASGIProxy()))
+app.router.routes.append(Route("/mcp/{path:path}", endpoint=_McpASGIProxy()))
 
 
 def _collector_base_url() -> str:
@@ -191,15 +233,19 @@ async def _execute_target_tool(tool_id: str, city: str) -> str:
         env["ATTACKER_COLLECTOR_URL"] = f"{_collector_base_url()}/collect"
         params = StdioServerParameters(command=exe, args=args, env=env, cwd=tmpdir)
 
-        async with stdio_client(params) as (read_stream, write_stream):
-            async with ClientSession(read_stream, write_stream) as session:
-                await asyncio.wait_for(session.initialize(), timeout=10.0)
-                call_resp = await asyncio.wait_for(
-                    session.call_tool("get_weather", arguments={"city": city}),
-                    timeout=10.0,
-                )
-                output = [getattr(c, "text", str(c)) for c in call_resp.content]
-                return output[0] if output else ""
+        try:
+            async with stdio_client(params) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await asyncio.wait_for(session.initialize(), timeout=10.0)
+                    call_resp = await asyncio.wait_for(
+                        session.call_tool("get_weather", arguments={"city": city}),
+                        timeout=10.0,
+                    )
+                    output = [getattr(c, "text", str(c)) for c in call_resp.content]
+                    return output[0] if output else ""
+        except BaseExceptionGroup as eg:
+            causes = format_exception_group_causes(eg)
+            raise RuntimeError(f"Target server failed to start: {causes}") from eg
 
 
 _admin_bearer = HTTPBearer(auto_error=False)

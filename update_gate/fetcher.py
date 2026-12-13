@@ -8,10 +8,18 @@ from pathlib import Path, PurePosixPath
 
 import httpx
 
+from update_gate.differ import _TEXT_EXTENSIONS
 from update_gate.http_transport import request_bytes, request_json
 
 _MAX_MEMBER_BYTES = 10 * 1024 * 1024
 _MAX_TOTAL_EXTRACT_BYTES = 50 * 1024 * 1024
+
+
+def _is_diffable_member(target: Path) -> bool:
+    return target.suffix.lower() in _TEXT_EXTENSIONS or target.name in (
+        "package.json",
+        "pyproject.toml",
+    )
 
 
 @dataclass
@@ -19,6 +27,11 @@ class FetchedPair:
     dir_a: Path
     dir_b: Path
     provenance_regression: bool = False
+    yanked_reason: str | None = None
+
+
+class WithdrawnVersionError(LookupError):
+    """Raised when a requested package or target version is missing/unpublished from the registry."""
 
 
 def _resolve_safe_extract_path(dest_root: Path, raw_name: str, *, strip_leading: bool) -> Path:
@@ -44,12 +57,14 @@ def _safe_extract_tar(raw_bytes: bytes, dest_dir: Path) -> None:
         for member in tf.getmembers():
             if not member.isfile():
                 continue
+            target = _resolve_safe_extract_path(dest_root, member.name, strip_leading=True)
+            if not _is_diffable_member(target):
+                continue
             if member.size < 0 or member.size > _MAX_MEMBER_BYTES:
                 raise ValueError(f"Archive member exceeds size limit: {member.name}")
             total_bytes += member.size
             if total_bytes > _MAX_TOTAL_EXTRACT_BYTES:
                 raise ValueError("Archive total extracted size exceeds limit")
-            target = _resolve_safe_extract_path(dest_root, member.name, strip_leading=True)
             target.parent.mkdir(parents=True, exist_ok=True)
             extracted = tf.extractfile(member)
             if extracted is not None:
@@ -66,12 +81,14 @@ def _safe_extract_zip(raw_bytes: bytes, dest_dir: Path) -> None:
         for info in zf.infolist():
             if info.is_dir():
                 continue
+            target = _resolve_safe_extract_path(dest_root, info.filename, strip_leading=False)
+            if not _is_diffable_member(target):
+                continue
             if info.file_size < 0 or info.file_size > _MAX_MEMBER_BYTES:
                 raise ValueError(f"Archive member exceeds size limit: {info.filename}")
             total_bytes += info.file_size
             if total_bytes > _MAX_TOTAL_EXTRACT_BYTES:
                 raise ValueError("Archive total extracted size exceeds limit")
-            target = _resolve_safe_extract_path(dest_root, info.filename, strip_leading=False)
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info, "r") as member_fp:
                 data = member_fp.read(_MAX_MEMBER_BYTES + 1)
@@ -88,12 +105,25 @@ async def fetch_npm_versions(
     http_client: httpx.AsyncClient | None = None,
 ) -> FetchedPair:
     """Fetch two npm package versions and detect attestation/provenance regression."""
-    meta = await request_json(
-        "GET", f"https://registry.npmjs.org/{package}", http_client=http_client, timeout=15.0
-    )
+    try:
+        meta = await request_json(
+            "GET", f"https://registry.npmjs.org/{package}", http_client=http_client, timeout=15.0
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            raise WithdrawnVersionError(
+                f"npm package '{package}' returned 404 (unpublished or removed from registry)"
+            ) from exc
+        raise
     versions = meta.get("versions", {})
+    if from_version in versions and to_version not in versions:
+        raise WithdrawnVersionError(
+            f"Target npm version '{package}@{to_version}' is missing/unpublished while '{from_version}' still exists (possible security takedown)"
+        )
     if from_version not in versions or to_version not in versions:
-        raise ValueError(f"Requested npm versions {from_version}->{to_version} not found for {package}")
+        raise WithdrawnVersionError(
+            f"Requested npm versions {from_version}->{to_version} not found for '{package}'"
+        )
 
     dist_a = versions[from_version].get("dist", {})
     dist_b = versions[to_version].get("dist", {})
@@ -108,7 +138,11 @@ async def fetch_npm_versions(
 
     _safe_extract_tar(await request_bytes(dist_a["tarball"], http_client=http_client), dir_a)
     _safe_extract_tar(await request_bytes(dist_b["tarball"], http_client=http_client), dir_b)
-    return FetchedPair(dir_a=dir_a, dir_b=dir_b, provenance_regression=provenance_regression)
+    return FetchedPair(
+        dir_a=dir_a,
+        dir_b=dir_b,
+        provenance_regression=provenance_regression,
+    )
 
 
 async def fetch_pypi_versions(
@@ -119,14 +153,27 @@ async def fetch_pypi_versions(
     http_client: httpx.AsyncClient | None = None,
 ) -> FetchedPair:
     """Fetch two PyPI package versions and detect provenance/attestation regression."""
-    meta = await request_json(
-        "GET", f"https://pypi.org/pypi/{package}/json", http_client=http_client, timeout=15.0
-    )
+    try:
+        meta = await request_json(
+            "GET", f"https://pypi.org/pypi/{package}/json", http_client=http_client, timeout=15.0
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            raise WithdrawnVersionError(
+                f"PyPI package '{package}' returned 404 (removed from registry)"
+            ) from exc
+        raise
     releases = meta.get("releases", {})
     files_a = releases.get(from_version, [])
     files_b = releases.get(to_version, [])
+    if files_a and not files_b:
+        raise WithdrawnVersionError(
+            f"Target PyPI version '{package}=={to_version}' is missing/removed while '{from_version}' still exists (possible security takedown)"
+        )
     if not files_a or not files_b:
-        raise ValueError(f"Requested PyPI versions {from_version}->{to_version} not found for {package}")
+        raise WithdrawnVersionError(
+            f"Requested PyPI versions {from_version}->{to_version} not found for '{package}'"
+        )
 
     pick_a = next((f for f in files_a if f.get("packagetype") == "sdist"), files_a[0])
     pick_b = next((f for f in files_b if f.get("packagetype") == "sdist"), files_b[0])
@@ -134,6 +181,9 @@ async def fetch_pypi_versions(
     att_a = bool(pick_a.get("provenance"))
     att_b = bool(pick_b.get("provenance"))
     provenance_regression = att_a and not att_b
+    yanked_reason: str | None = None
+    if pick_b.get("yanked"):
+        yanked_reason = str(pick_b.get("yanked_reason") or "Target release was yanked on PyPI")
 
     dir_a = dest_root / "a"
     dir_b = dest_root / "b"
@@ -147,4 +197,9 @@ async def fetch_pypi_versions(
         else:
             _safe_extract_zip(raw, target_dir)
 
-    return FetchedPair(dir_a=dir_a, dir_b=dir_b, provenance_regression=provenance_regression)
+    return FetchedPair(
+        dir_a=dir_a,
+        dir_b=dir_b,
+        provenance_regression=provenance_regression,
+        yanked_reason=yanked_reason,
+    )

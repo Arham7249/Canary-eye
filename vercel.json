@@ -4,7 +4,13 @@
     "app": {
       "root": ".",
       "framework": "fastapi",
-      "entrypoint": "polygraph_mcp.api:app"
+      "entrypoint": "polygraph_mcp.api:app",
+      "functions": {
+        "**": {
+          "maxDuration": 60,
+          "includeFiles": "demo_suite/**"
+        }
+      }
     },
     "web_ui": {
       "root": "web_ui",
