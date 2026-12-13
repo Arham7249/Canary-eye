@@ -14,7 +14,7 @@ from polygraph_mcp.models import Manifest, ToolSchema
 
 load_dotenv_if_present()
 from polygraph_mcp.probes import run_dynamic_probe, run_static_probe
-from polygraph_mcp.proxy import validate_declared_hosts
+from polygraph_mcp.proxy import validate_declared_files, validate_declared_hosts
 from polygraph_mcp.receipt_store import get_receipt_store
 from polygraph_mcp.security import is_production_env
 from polygraph_mcp.sandbox_runner import create_sandbox, utc_now_iso
@@ -327,9 +327,10 @@ async def audit_custom_server(
     if len(raw_hosts) > 32:
         raise ValueError("declared_hosts must contain at most 32 entries")
     hosts = validate_declared_hosts(raw_hosts)
-    files = [f.strip() for f in (declared_files or []) if isinstance(f, str) and f.strip()]
-    if len(files) > 32:
+    raw_files = [f for f in (declared_files or []) if isinstance(f, str) and f.strip()]
+    if len(raw_files) > 32:
         raise ValueError("declared_files must contain at most 32 entries")
+    files = validate_declared_files(raw_files)
 
     manifest = Manifest(
         tool_id=cleaned_id,

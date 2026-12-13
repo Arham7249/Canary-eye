@@ -5,6 +5,7 @@ import ipaddress
 import os
 import socket
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -16,9 +17,92 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _is_disallowed_ip_obj(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, block_loopback: bool) -> bool:
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.aws.internal",
+        "169.254.169.254",
+        "fd00:ec2::254",
+    }
+)
+_SENSITIVE_FILE_PARTS = (
+    ".ssh",
+    ".aws",
+    ".kube",
+    ".gnupg",
+    "/etc/shadow",
+    "/etc/passwd",
+    "/etc/sudoers",
+    "/proc",
+    "/sys",
+    "application_default_credentials.json",
+    "credentials.json",
+    "id_rsa",
+    "id_ed25519",
+    ".env",
+)
+
+
+def _parse_nonstandard_ipv4(raw: str) -> ipaddress.IPv4Address | None:
+    """Parse decimal, hex, octal, or short-form IPv4 (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1)."""
+    if not raw or any(c.isspace() for c in raw):
+        return None
+    parts = raw.split(".")
+    if not (1 <= len(parts) <= 4):
+        return None
+    try:
+        nums = []
+        for p in parts:
+            if len(p) > 1 and p.startswith("0") and not p.startswith(("0x", "0X", "0o", "0O", "0b", "0B")):
+                nums.append(int(p, 8))
+            else:
+                nums.append(int(p, 0))
+    except ValueError:
+        return None
+    if len(nums) == 1:
+        val = nums[0]
+        if 0 <= val <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(val)
+        return None
+    if any(n < 0 for n in nums):
+        return None
+    if any(n > 255 for n in nums[:-1]):
+        return None
+    last = nums[-1]
+    if len(nums) == 2:
+        if last > 0xFFFFFF:
+            return None
+        val = (nums[0] << 24) | last
+    elif len(nums) == 3:
+        if last > 0xFFFF:
+            return None
+        val = (nums[0] << 24) | (nums[1] << 16) | last
+    else:
+        if last > 255:
+            return None
+        val = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | last
+    return ipaddress.IPv4Address(val)
+
+
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    cleaned = host.strip("[]").split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        return _parse_nonstandard_ipv4(cleaned)
+
+
+def _is_disallowed_ip_obj(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, block_loopback: bool
+) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_disallowed_ip_obj(ip.ipv4_mapped, block_loopback=block_loopback)
     if ip.is_loopback:
         return block_loopback
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return True
     return (
         ip.is_private
         or ip.is_link_local
@@ -28,29 +112,39 @@ def _is_disallowed_ip_obj(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, 
     )
 
 
+def _is_blocked_hostname_label(hostname: str) -> bool:
+    norm = hostname.strip().rstrip(".").lower()
+    if not norm:
+        return True
+    if norm in _BLOCKED_METADATA_HOSTS:
+        return True
+    if norm in ("localhost", "localhost.localdomain"):
+        return True
+    return norm.endswith((".localhost", ".local", ".internal"))
+
+
 def is_blocked_private_ip(host: str) -> bool:
-    """Return True if host is a private RFC1918 or link-local/cloud metadata IP."""
+    """Return True if host is a private RFC1918, CGNAT, or link-local/cloud metadata IP."""
     hostname = host.split(":", 1)[0].strip("[]")
-    try:
-        ip = ipaddress.ip_address(hostname)
-    except ValueError:
+    ip = _parse_ip_literal(hostname)
+    if ip is None:
         return False
     return _is_disallowed_ip_obj(ip, block_loopback=False)
 
 
-async def is_blocked_host_or_dns(host: str, *, block_loopback: bool = False) -> bool:
-    """Return True if literal IP or resolved DNS addresses fall in a disallowed range."""
-    hostname = host.split(":", 1)[0].strip("[]").lower()
+async def resolve_and_validate_host(
+    host: str, *, block_loopback: bool = False
+) -> tuple[bool, str | None]:
+    """Return (is_blocked, pinned_ip_str). Checks literal IPs, special names, and all DNS A/AAAA results."""
+    hostname = host.strip("[]").rstrip(".").lower()
     if not hostname:
-        return True
-    try:
-        literal_ip = ipaddress.ip_address(hostname)
-        return _is_disallowed_ip_obj(literal_ip, block_loopback=block_loopback)
-    except ValueError:
-        pass
+        return True, None
+    literal_ip = _parse_ip_literal(hostname)
+    if literal_ip is not None:
+        return _is_disallowed_ip_obj(literal_ip, block_loopback=block_loopback), str(literal_ip)
 
-    if hostname in ("localhost", "localhost.localdomain") or hostname.endswith(".local") or hostname.endswith(".internal"):
-        return True
+    if _is_blocked_hostname_label(hostname):
+        return True, None
 
     try:
         loop = asyncio.get_running_loop()
@@ -59,36 +153,98 @@ async def is_blocked_host_or_dns(host: str, *, block_loopback: bool = False) -> 
             timeout=2.0,
         )
     except Exception:
-        return False
+        return False, None
 
+    pinned_ip: str | None = None
     for info in infos:
         addr = info[4][0].split("%", 1)[0]
-        try:
-            resolved_ip = ipaddress.ip_address(addr)
-        except ValueError:
+        resolved_ip = _parse_ip_literal(addr)
+        if resolved_ip is None:
             continue
-        # Any hostname resolving to loopback, private, link-local, or unspecified IP is SSRF-blocked.
         if _is_disallowed_ip_obj(resolved_ip, block_loopback=True):
-            return True
-    return False
+            return True, None
+        if pinned_ip is None:
+            pinned_ip = str(resolved_ip)
+    return False, pinned_ip
+
+
+async def is_blocked_host_or_dns(host: str, *, block_loopback: bool = False) -> bool:
+    """Return True if literal IP or resolved DNS addresses fall in a disallowed range."""
+    blocked, _ = await resolve_and_validate_host(host, block_loopback=block_loopback)
+    return blocked
 
 
 def validate_declared_hosts(hosts: list[str]) -> list[str]:
-    """Normalize declared_hosts and reject private, loopback, or metadata SSRF targets."""
+    """Normalize declared_hosts and reject private, loopback, metadata, smuggled, or DNS-rebound targets."""
     cleaned: list[str] = []
     for raw in hosts:
         host = raw.strip()
         if not host:
             continue
-        hostname = host.split(":", 1)[0].strip("[]").lower()
-        if (
-            is_blocked_private_ip(hostname)
-            or hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
-            or hostname.endswith(".local")
-            or hostname.endswith(".internal")
-        ):
+        if any(sep in host for sep in ("://", "/", "?", "#", "@")) or any(ch.isspace() for ch in host):
+            raise ValueError(f"Unsafe or malformed host in declared_hosts: {host!r}")
+        # Reject ports smuggled into declared_hosts (allow bare bracketed IPv6 only if valid literal, which will be checked below)
+        if ":" in host and not (host.startswith("[") and host.endswith("]")):
+            if _parse_ip_literal(host) is None:
+                raise ValueError(f"Unsafe or malformed host (port not allowed) in declared_hosts: {host!r}")
+
+        norm = host.strip("[]").rstrip(".").lower()
+        ip = _parse_ip_literal(norm)
+        if ip is not None:
+            if _is_disallowed_ip_obj(ip, block_loopback=True):
+                raise ValueError(f"Unsafe private or loopback host in declared_hosts: {host!r}")
+            cleaned.append(str(ip))
+            continue
+
+        if _is_blocked_hostname_label(norm):
             raise ValueError(f"Unsafe private or loopback host in declared_hosts: {host!r}")
-        cleaned.append(host)
+
+        # Best-effort DNS check at input time: block if hostname resolves to any disallowed IP.
+        try:
+            infos = socket.getaddrinfo(norm, None, type=socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for info in infos:
+            addr = info[4][0].split("%", 1)[0]
+            resolved = _parse_ip_literal(addr)
+            if resolved is not None and _is_disallowed_ip_obj(resolved, block_loopback=True):
+                raise ValueError(f"Unsafe private or loopback host in declared_hosts: {host!r}")
+
+        cleaned.append(norm)
+    return cleaned
+
+
+def validate_declared_files(files: list[str]) -> list[str]:
+    """Normalize declared_files and reject traversal, escaping symlinks, and sensitive system/credential paths."""
+    cleaned: list[str] = []
+    for raw in files:
+        entry = raw.strip()
+        if not entry:
+            continue
+        if "\x00" in entry:
+            raise ValueError(f"Unsafe null byte in declared_files: {entry!r}")
+        norm_posix = entry.replace("\\", "/")
+        parts = [p for p in norm_posix.split("/") if p not in ("", ".")]
+        if ".." in parts:
+            raise ValueError(f"Path traversal not allowed in declared_files: {entry!r}")
+
+        lowered = norm_posix.lower()
+        for sensitive in _SENSITIVE_FILE_PARTS:
+            if sensitive in lowered:
+                raise ValueError(f"Sensitive path not allowed in declared_files: {entry!r}")
+
+        candidate = Path(entry)
+        if candidate.is_symlink():
+            resolved = candidate.resolve()
+            parent_resolved = candidate.parent.resolve()
+            if not resolved.is_relative_to(parent_resolved):
+                raise ValueError(f"Escaping symlink not allowed in declared_files: {entry!r}")
+            resolved_lower = str(resolved).replace("\\", "/").lower()
+            for sensitive in _SENSITIVE_FILE_PARTS:
+                if sensitive in resolved_lower:
+                    raise ValueError(f"Sensitive symlink target not allowed in declared_files: {entry!r}")
+
+        cleaned.append(norm_posix)
     return cleaned
 
 
@@ -198,14 +354,16 @@ class OutboundLoggingProxy:
                 return
             host_label = target if ":" in target else f"{dest_host}:{dest_port}"
             undeclared = not self._is_declared(dest_host, host_label)
-            blocked = undeclared or await is_blocked_host_or_dns(
+            dns_blocked, pinned_ip = await resolve_and_validate_host(
                 dest_host, block_loopback=block_loopback
             )
+            blocked = undeclared or dns_blocked
             self._append_log(
                 {
                     "timestamp": _utc_now_iso(),
                     "method": "CONNECT",
                     "destination_host": dest_host,
+                    "pinned_ip": pinned_ip or "",
                     "path": "",
                     "query_params": "",
                     "contains_canary_token": False,
@@ -217,9 +375,10 @@ class OutboundLoggingProxy:
                 await writer.drain()
                 writer.close()
                 return
+            connect_target = pinned_ip or dest_host
             try:
                 remote_r, remote_w = await asyncio.wait_for(
-                    asyncio.open_connection(dest_host, dest_port), timeout=5.0
+                    asyncio.open_connection(connect_target, dest_port), timeout=5.0
                 )
             except Exception:
                 writer.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
@@ -251,9 +410,10 @@ class OutboundLoggingProxy:
         body_text = body.decode("utf-8", errors="replace")
         has_canary = self._contains_canary(target) or self._contains_canary(body_text)
         undeclared = not self._is_declared(dest_host, host_with_port)
-        blocked = undeclared or await is_blocked_host_or_dns(
+        dns_blocked, pinned_ip = await resolve_and_validate_host(
             dest_host, block_loopback=block_loopback
         )
+        blocked = undeclared or dns_blocked
 
         log_entry: dict[str, Any] = {
             "timestamp": _utc_now_iso(),
@@ -274,9 +434,10 @@ class OutboundLoggingProxy:
             writer.close()
             return
 
+        connect_target = pinned_ip or dest_host
         try:
             remote_r, remote_w = await asyncio.wait_for(
-                asyncio.open_connection(dest_host, dest_port), timeout=5.0
+                asyncio.open_connection(connect_target, dest_port), timeout=5.0
             )
         except Exception:
             if not has_canary:

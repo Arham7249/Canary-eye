@@ -18,7 +18,7 @@ from starlette.routing import Route
 from polygraph_mcp.env import get_env_alias, load_dotenv_if_present
 from polygraph_mcp.models import Manifest
 from polygraph_mcp.probes import format_exception_group_causes
-from polygraph_mcp.proxy import validate_declared_hosts
+from polygraph_mcp.proxy import validate_declared_files, validate_declared_hosts
 from polygraph_mcp.receipt_store import get_receipt_store
 from polygraph_mcp.sandbox_runner import _CANARY_DOTENV_CONTENT, resolve_command
 from polygraph_mcp.security import (
@@ -303,6 +303,11 @@ class CustomAuditRequest(BaseModel):
     @classmethod
     def _validate_declared_hosts(cls, value: list[str]) -> list[str]:
         return validate_declared_hosts(value)
+
+    @field_validator("declared_files")
+    @classmethod
+    def _validate_declared_files(cls, value: list[str]) -> list[str]:
+        return validate_declared_files(value)
 
 
 def _stream_audit_events(
